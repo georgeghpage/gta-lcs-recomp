@@ -46,6 +46,7 @@ class MetalReportTest(unittest.TestCase):
         result = log_summary([
             "[upload] whole 10 (8 KB) partial 2 (1 KB) skipped 4",
             "[upload] whole 8 (5 KB) partial 0 (0 KB) skipped 3",
+            "[upload] block lists: 8 reused of 11 deferred",
             "[rhi] metal: 3 redundant allocation clears avoided in this interval",
             "[rhi] metal: 1 redundant allocation clears avoided in this interval",
             "[rhi] metal per frame: 80 draws, 3.0 passes, 1.0 suspended, 6.0 KB uploaded; 12 ms compiling shaders so far",
@@ -56,6 +57,8 @@ class MetalReportTest(unittest.TestCase):
         self.assertEqual(result["skipped_transfers"], 7)
         self.assertEqual(result["whole_transfers"], 18)
         self.assertEqual(result["allocation_clears_avoided"], 4)
+        self.assertEqual(result["block_lists_reused"], 8)
+        self.assertEqual(result["block_lists_requested"], 11)
         self.assertEqual(result["cumulative_library_ms"], 14)
         self.assertEqual(result["max_interval_draws_per_frame"], 80)
         self.assertEqual(result["cpu_at_largest_spike_ms"], 2)

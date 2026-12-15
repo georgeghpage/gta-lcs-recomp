@@ -52,6 +52,7 @@ UPLOAD = re.compile(r"\[upload\] whole (\d+) .*?partial (\d+) .*?skipped (\d+)")
 BINDS = re.compile(r"\[upload\] texture binds: .*?, (\d+) looked up \((\d+) found cached\)")
 AUDIO = re.compile(r"\[audio\] .*?dropped (\d+)")
 CLEARS = re.compile(r"\[rhi\] metal: (\d+) redundant allocation clears avoided in this interval")
+BLOCKS = re.compile(r"\[upload\] block lists: (\d+) reused of (\d+) deferred")
 COMPARE = re.compile(r"\[upload\] pending compare \((?:verify|active)\): (\d+) probes, (\d+) matches, (\d+) bytes matched")
 VERIFY = re.compile(r"\[upload\] pending compare \(verify\): .*?, (\d+) disagreements")
 
@@ -80,6 +81,7 @@ def log_summary(lines):
             if wall > out.get("largest_host_spike_ms", 0):
                 out.update(largest_host_spike_ms=wall, cpu_at_largest_spike_ms=cpu)
         for pattern, names in ((UPLOAD, ("whole_transfers", "partial_transfers", "skipped_transfers")),
+                               (BLOCKS, ("block_lists_reused", "block_lists_requested")),
                                (COMPARE, ("compare_probes", "compare_matches", "compare_matched_bytes")),
                                (VERIFY, ("compare_disagreements",)),
                                (BINDS, ("texture_lookups", "texture_hits")),

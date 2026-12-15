@@ -68,6 +68,17 @@ Before enabling by default, compare GS busy time, p99 and images with identical
 inputs, including dynamic textures and framebuffer feedback. Failed comparisons
 cost extra reads. No runtime benefit or visual parity has been measured yet.
 
+### Storage for queued texture writes
+
+The M2 base log's `[upload] lazy` intervals total 6,931,160 deferred transfers.
+Each used to copy a scratch block list into its own vector. `deferUpload` now fills
+the owning vector directly. Both obsolete and materialized entries release it after
+the block counters are updated. The pool keeps at most 256 cleared lists of up to
+512 two-byte IDs each (256 KiB payload). Sorting, deduplication, overwrite tracking
+and materialization order are unchanged. `PS2X_HW_UPSTATS` logs how many requests
+received a pooled vector. A reused vector can still grow. The copy count follows
+from the source and logged requests, without a post-change timing measurement.
+
 ## The disc
 
 - `SYSTEM.CNF`: `BOOT2 = cdrom0:\SLUS_214.23;1`, `VER = 1.01`, NTSC. The executable is 2,994,708 bytes, SHA-1

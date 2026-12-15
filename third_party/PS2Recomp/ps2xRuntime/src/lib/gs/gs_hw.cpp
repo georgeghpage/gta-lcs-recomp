@@ -4803,13 +4803,27 @@ namespace
             return source;
         }
 
-        void retire(PendingUpload &u)
+        // [gta-recomp] Reuse the small block lists as well as the bytes. Only finished
+        // entries release storage. The pool retains at most 256 KiB of block payload.
+        std::vector<std::vector<uint16_t>> m_uploadBlockPool;
+        uint64_t m_reusedBlockLists = 0;
+        void finishUpload(PendingUpload &u)
         {
             u.done = true;
             for (uint16_t b : u.blocks)
                 --m_blockPending[b];
             m_pendingBytes -= u.data.size();
             recycleUploadData(u.data);
+            if (m_uploadBlockPool.size() < 256u && u.blocks.capacity() <= 512u)
+            {
+                u.blocks.clear();
+                m_uploadBlockPool.push_back(std::move(u.blocks));
+            }
+        }
+
+        void retire(PendingUpload &u)
+        {
+            finishUpload(u);
             while (!m_pendingUploads.empty() && m_pendingUploads.front().done)
             {
                 m_pendingUploads.pop_front();
@@ -4820,10 +4834,16 @@ namespace
         uint64_t deferUpload(const uint8_t *data, uint32_t sizeBytes, uint32_t raster, uint64_t hash)
         {
             const GSTransferCommand &t = m_transfer;
-            m_scratchTouched.clear();
+            PendingUpload pu;
+            if (!m_uploadBlockPool.empty())
+            {
+                pu.blocks = std::move(m_uploadBlockPool.back());
+                m_uploadBlockPool.pop_back();
+                ++m_reusedBlockLists;
+            }
             m_scratchFull.clear();
             rectBlocks(t.bitbltbuf.dpsm, t.bitbltbuf.dbp, t.bitbltbuf.dbw, t.trxpos.dsax, t.trxpos.dsay, t.trxreg.rrw, t.trxreg.rrh,
-                       m_scratchTouched, &m_scratchFull);
+                       pu.blocks, &m_scratchFull);
             // blocks this upload overwrites completely: earlier queued writers of them lose those blocks
             for (uint16_t b : m_scratchFull)
             {
@@ -4836,7 +4856,6 @@ namespace
                         }
                 m_blockWriters[b].clear();
             }
-            PendingUpload pu;
             pu.cmd = t;
             pu.raster = raster;
             pu.hash = hash;
@@ -4846,7 +4865,6 @@ namespace
                 m_uploadBufferPool.pop_back();
             }
             pu.data.assign(data, data + sizeBytes);
-            pu.blocks = m_scratchTouched;
             std::sort(pu.blocks.begin(), pu.blocks.end());
             pu.blocks.erase(std::unique(pu.blocks.begin(), pu.blocks.end()), pu.blocks.end());
             pu.live = static_cast<uint32_t>(pu.blocks.size());
@@ -4977,11 +4995,7 @@ namespace
                 PendingUpload &u = m_pendingUploads[i];
                 m_cpu.BeginTransfer(u.cmd);
                 m_cpu.UploadImage(u.data.data(), static_cast<uint32_t>(u.data.size()));
-                u.done = true;
-                for (uint16_t b : u.blocks)
-                    --m_blockPending[b];
-                m_pendingBytes -= u.data.size();
-                recycleUploadData(u.data);
+                finishUpload(u);
                 ++m_lazyWritten;
                 wrote = true;
             }
@@ -5066,6 +5080,9 @@ namespace
             if (!stats || ps2x::hostNow() - lastReport < std::chrono::seconds(5))
                 return;
             lastReport = ps2x::hostNow();
+            std::fprintf(stderr, "[upload] block lists: %llu reused of %llu deferred\n",
+                         (unsigned long long)m_reusedBlockLists, (unsigned long long)m_lazyDeferred);
+            m_reusedBlockLists = 0;
             if (m_compareProbes)
             {
                 std::fprintf(stderr, "[upload] pending compare (%s): %llu probes, %llu matches, %llu bytes matched, %llu disagreements\n",
