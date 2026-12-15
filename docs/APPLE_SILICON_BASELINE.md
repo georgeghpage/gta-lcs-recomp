@@ -25,7 +25,7 @@ One run per configuration, inclusive CSV timestamps 10–30 s. FPS equals 1,000 
 
 | Recording | Rows | FPS | p50 ms | p95 ms | p99 ms | Max ms | Audio underruns |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| base | 1,186 | 59.30 | 16.667 | 16.701 | 16.950 | 129.059 | 1 |
+| base | 1,186 | 59.29 | 16.667 | 16.701 | 16.950 | 129.059 | 1 |
 | gsprof | 2,399 | 119.95 | 8.333 | 8.351 | 8.365 | 12.614 | 0 |
 | high | 1,200 | 60.00 | 16.667 | 16.693 | 16.726 | 17.225 | 0 |
 | native | 303 | 15.10 | 41.333 | 214.025 | 302.424 | 381.623 | 2 |
@@ -45,7 +45,7 @@ Per game sample, means. Game is the residual after the runtime's timed phases. R
 |---|---:|---:|---:|---:|---:|---:|
 | base | 61.310 | 2,972 | 48.48 | 34.766 | 1,063.455 | 2 |
 | gsprof | 30.559 | 3,432 | 112.31 | 16.351 | 473.749 | 1 |
-| high | 69.813 | 4,075 | 58.37 | 16.876 | 413.690 | 3 |
+| high | 70.213 | 4,099 | 58.38 | 16.876 | 413.690 | 3 |
 | native | 35.401 | 624 | 17.63 | 297.682 | 971.719 | 5 |
 
 The runner stopped at its time limits (124). Buffered tail samples can be lost. No run establishes long-session stability. Logging and sampling overhead differ.
@@ -64,7 +64,13 @@ Raw files stay in ignored `build/phase0/<recording>.csv` and `build/run/phase0-<
 
 ```sh
 python3 tools/perf_report.py build/phase0/base.csv --from 10 --to 30
+python3 tools/metal_report.py build/phase0/native.csv --log build/run/phase0-native.log --from 10 --to 30
+python3 tools/test_metal_report.py
 ```
+
+`metal_report.py` prints JSON. Only `csv_window` follows the time filter. `whole_log_only` keeps the independent diagnostic intervals separate. It sums reported transfers, lookups and audio drops, takes the maximum of cumulative shader time and reports the largest observed RGBA8 payload per framebuffer base. Missing data stays absent. An isolated zero host FPS sample is normal if a game interval contains no host tick. Consecutive zero samples in base covered 11.31 seconds.
+
+Across printed base intervals, 6,076,783 of 13,010,801 whole transfers were skipped (46.71%), and 1,540,361 of 1,541,530 cache lookups hit (99.92%). Repeated binds and memo hits bypass those lookups. The audio logs recorded 562,598 dropped frames in base, 56,167 in gsprof, 46,413 in high and 69,845 in native, including startup. These totals cover different durations and exclude any unreported tail.
 
 ## Regression design for a separate test host
 

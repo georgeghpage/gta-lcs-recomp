@@ -71,11 +71,13 @@ def main():
     for p in PHASES:
         m = mean(rows, p)
         print(f"  {p[:-3]:<7}{m:7.2f}  {100 * m / total if total else 0:5.1f}%  p95 {pct(sorted(r[p] for r in rows), .95):6.2f}")
-    print("per frame: " + "  ".join(f"{c} {mean(rows, c):.0f}" for c in COUNTERS))
+    # Texture creations often average less than one per game frame after warmup.
+    print("per frame: " + "  ".join(f"{c} {mean(rows, c):.3f}" if c == "tex_uploads"
+                                    else f"{c} {mean(rows, c):.0f}" for c in COUNTERS))
     host = [r for r in rows if r["host_fps"] > 0]
     if host:
         print(f"host     {mean(host, 'host_fps'):6.1f} fps  {mean(host, 'host_ms'):.1f} ms/frame  "
-              f"GPU submit {mean(host, 'gl_ms'):.2f} ms (p95 {pct(sorted(r['gl_ms'] for r in host), .95):.2f})")
+              f"host UploadFrame {mean(host, 'gl_ms'):.2f} ms (p95 {pct(sorted(r['gl_ms'] for r in host), .95):.2f})")
     print(f"audio    {mean(rows, 'audio_ms'):.0f} ms queued on average, min {min(r['audio_ms'] for r in rows):.0f}, "
           f"{int(sum(r['underruns'] for r in rows))} underruns")
 
