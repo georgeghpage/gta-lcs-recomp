@@ -92,6 +92,22 @@ and materialization order are unchanged. `PS2X_HW_UPSTATS` logs how many request
 received a pooled vector. A reused vector can still grow. The copy count follows
 from the source and logged requests, without a post-change timing measurement.
 
+### Repeated upload rectangles
+
+In two M2 gsprof intervals `GSMem::RectBlocks` accounts for 1.5% of GS samples,
+across all callers. On a matching re-send, `UploadImage` used to enumerate, sort
+and deduplicate the very blocks already stored by `deferUpload`. A live queued ID
+and equal format, base, stride, destination and size now allow reading that list
+in place. The renderer still checks the latest writer of every block, live count,
+hash, byte count, rectangle and target overlap. A stale ID falls back to rebuilding.
+No new texture or block storage is retained.
+
+`PS2X_HW_PENDING_BLOCKS=0` forces reconstruction. Either existing verification
+mode (`PS2X_HW_PENDING_SKIP=verify` or `PS2X_HW_PENDING_COMPARE=verify`) uses the
+rebuilt list and compares any reusable list with it. `PS2X_HW_UPSTATS=1` reports
+reuse, verification and mismatch counts separately. A mismatch blocks rollout.
+No new hardware timings or runtime verification counts are available yet.
+
 ## The disc
 
 - `SYSTEM.CNF`: `BOOT2 = cdrom0:\SLUS_214.23;1`, `VER = 1.01`, NTSC. The executable is 2,994,708 bytes, SHA-1

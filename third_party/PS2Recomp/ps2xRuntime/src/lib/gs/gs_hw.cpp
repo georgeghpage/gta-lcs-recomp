@@ -4519,15 +4519,11 @@ namespace
                     at->second.dpsm == dpsm && at->second.x == t.trxpos.dsax && at->second.y == t.trxpos.dsay &&
                     at->second.w == t.trxreg.rrw && at->second.h == t.trxreg.rrh && !overlapsRenderTarget(first, last))
                 {
-                    m_scratchTouched.clear();
-                    m_scratchFull.clear();
-                    rectBlocks(dpsm, t.bitbltbuf.dbp, t.bitbltbuf.dbw, t.trxpos.dsax, t.trxpos.dsay, t.trxreg.rrw, t.trxreg.rrh,
-                               m_scratchTouched, &m_scratchFull);
-                    std::sort(m_scratchTouched.begin(), m_scratchTouched.end());
-                    m_scratchTouched.erase(std::unique(m_scratchTouched.begin(), m_scratchTouched.end()), m_scratchTouched.end());
-                    const PendingUpload *u = soleQueuedWriter(m_scratchTouched);
+                    // [gta-recomp] Reuse geometry only. A partial write may have changed the latest writer.
+                    const auto &blocks = pendingRectBlocks(t, at->second.pendingId, pendingSkip == 2 || m_pendingCompare == 2);
+                    const PendingUpload *u = soleQueuedWriter(blocks);
                     if (u && u->hash == dataHash && u->data.size() == sizeBytes && u->live == u->blocks.size() &&
-                        u->blocks == m_scratchTouched && sameUploadRect(u->cmd, t))
+                        (&u->blocks == &blocks || u->blocks == blocks) && sameUploadRect(u->cmd, t))
                     {
                         if (pendingSkip == 1)
                         {
@@ -4776,6 +4772,36 @@ namespace
                 return nullptr;
             PendingUpload &u = m_pendingUploads[static_cast<size_t>(id - m_pendingFrontId)];
             return u.done ? nullptr : &u;
+        }
+
+        // [gta-recomp] deferUpload already sorted and deduplicated this exact rectangle.
+        // sameUploadRect checks all seven rectBlocks inputs. The list is immutable until
+        // finishUpload, and the caller finishes reading it before mutating the queue.
+        const std::vector<uint16_t> &pendingRectBlocks(const GSTransferCommand &t, uint64_t id, bool verify)
+        {
+            static const bool reuse = [] {
+                const char *v = std::getenv("PS2X_HW_PENDING_BLOCKS");
+                return !(v && *v == '0');
+            }();
+            const PendingUpload *hint = reuse ? pendingById(id) : nullptr;
+            const bool match = hint && sameUploadRect(hint->cmd, t);
+            if (match && !verify)
+            {
+                ++m_rectsReused;
+                return hint->blocks;
+            }
+            m_scratchTouched.clear();
+            rectBlocks(t.bitbltbuf.dpsm, t.bitbltbuf.dbp, t.bitbltbuf.dbw, t.trxpos.dsax, t.trxpos.dsay,
+                       t.trxreg.rrw, t.trxreg.rrh, m_scratchTouched, nullptr);
+            std::sort(m_scratchTouched.begin(), m_scratchTouched.end());
+            m_scratchTouched.erase(std::unique(m_scratchTouched.begin(), m_scratchTouched.end()), m_scratchTouched.end());
+            if (match)
+            {
+                ++m_rectsChecked;
+                if (hint->blocks != m_scratchTouched && ++m_rectMismatches == 1)
+                    std::fprintf(stderr, "[upload] pending block list mismatch at dbp %u\n", t.bitbltbuf.dbp);
+            }
+            return m_scratchTouched;
         }
 
         // [gta-recomp] The queued upload that is the latest writer of every one of these blocks, if one is (none: a block
@@ -5083,6 +5109,9 @@ namespace
             std::fprintf(stderr, "[upload] block lists: %llu reused of %llu deferred\n",
                          (unsigned long long)m_reusedBlockLists, (unsigned long long)m_lazyDeferred);
             m_reusedBlockLists = 0;
+            std::fprintf(stderr, "[upload] pending rectangles: %llu reused, %llu checked, %llu mismatches\n",
+                         (unsigned long long)m_rectsReused, (unsigned long long)m_rectsChecked, (unsigned long long)m_rectMismatches);
+            m_rectsReused = m_rectsChecked = m_rectMismatches = 0;
             if (m_compareProbes)
             {
                 std::fprintf(stderr, "[upload] pending compare (%s): %llu probes, %llu matches, %llu bytes matched, %llu disagreements\n",
@@ -6290,6 +6319,7 @@ namespace
         uint64_t m_bindCalls = 0, m_bindRepeats = 0, m_bindLookups = 0, m_bindLookupHits = 0; // [gta-recomp] PS2X_HW_UPSTATS
         std::unordered_map<uint32_t, UploadInfo> m_uploadAt;
         uint64_t m_skippedUploads = 0;
+        uint64_t m_rectsReused = 0, m_rectsChecked = 0, m_rectMismatches = 0;
         const int m_pendingCompare = [] {
             const char *e = std::getenv("PS2X_HW_PENDING_COMPARE");
             return !e ? 0 : *e == 'v' ? 2 : *e == '1' ? 1 : 0;

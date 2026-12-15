@@ -46,6 +46,14 @@ class MetalReportTest(unittest.TestCase):
         self.assertNotIn("audio_dropped_frames", result)
         self.assertNotIn("allocation_clears_avoided", result)
 
+    def test_pending_rectangles_distinguish_reuse_from_verification(self):
+        result = log_summary([
+            "[upload] pending rectangles: 8 reused, 0 checked, 0 mismatches",
+            "[upload] pending rectangles: 0 reused, 7 checked, 1 mismatches",
+            "[upload] pending rectangles: 0 reused, 6 checked, 0 mismatches",
+        ])
+        self.assertEqual(result, dict(pending_rects_reused=8, pending_rects_checked=13, pending_rect_mismatches=1))
+
     def test_pending_compare_intervals(self):
         result = log_summary([
             "[upload] pending compare (verify): 10 probes, 8 matches, 2048 bytes matched, 1 disagreements",
