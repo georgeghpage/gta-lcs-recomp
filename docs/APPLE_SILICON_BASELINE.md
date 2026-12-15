@@ -70,6 +70,32 @@ python3 tools/test_metal_report.py
 
 `metal_report.py` prints JSON. `csv_window` describes the selected game samples. `whole_log_only` sums printed transfers, lookups and audio drops, takes the maximum of cumulative compilation times and reports the largest observed RGBA8 payload per framebuffer base. An isolated zero host FPS sample is normal if a game interval contains no host tick. Consecutive zero samples in base covered 11.31 seconds.
 
+### Opt-in Metal summary
+
+`PS2X_METAL_SUMMARY=1` logs the GS scale, native-frame mode, requested MSAA, configured filtering and
+trails setting at renderer creation. It reports the actual drawable dimensions, VSync and observed
+Metal attachment sample counts on the first present and then about every five seconds. If the
+window has no drawable, its dimensions are unavailable. The sample counts cover render encoders
+opened since the prior sample, including single-sample passes. Anisotropy applies only to eligible
+game textures with mips. Keep settings fixed during each comparison.
+
+Pass the matching CSV and log to `tools/metal_report.py --log … --from … --to …`.
+`metal_summary.window` uses the same monotonic clock origin as the CSV. CPU seconds per wall
+second use two adjacent samples inside the chosen window. Values above one represent work
+across multiple threads. Thermal transitions and allocated-byte peaks are limited to sampled
+moments. A hung host stops emitting summaries. Metal allocation bytes and the recommended
+working-set size describe the selected device. The recommendation is a performance threshold.
+Thermal state describes system pressure. Temperature, energy and clock throttling need
+independent measurements.
+
+Use the summary for the first paired comparisons on an authorized host. Start at 2×, 60 FPS and
+one sample, then compare `LCS_PS2_BLUR=0` alone if a clearer image is desired. The switch skips the
+warped blend while retaining tint and the separate motion history. Try `PS2X_HW_ANISO=2` separately.
+Consider 3× only after representative sustained 2× play passes the pacing, audio and thermal checks.
+Use `PS2X_AUDIO_STATS=1` on both sides to check drops. Use the verbose trace separately for GPU
+timing and its coverage. Host timing and CPU workload can guide follow-up measurements.
+Keep the paired log before another launcher run replaces it. Unset diagnostics after capture.
+
 ### Opt-in Metal frame trace
 
 `PS2X_METAL_TRACE=1` adds `[metal-trace]` lines to the game log. Leave it unset for normal play.
@@ -107,6 +133,14 @@ and actual Metal sample counts. They count allocations, spare reuse and count-li
 auxiliary effects, compression, allocation overhead and resources retained by in-flight command buffers. The
 saved recordings contain no spare snapshots. The eight-entry policy stays in use pending evidence of unused
 oversized spares and measured allocation churn.
+
+The effect lines count the largest history copy dimensions, copied RGBA8 payload per interval,
+retained history and trails surfaces, and the nominal trails write-back and single-sample display-copy
+payloads. The report divides totals by printed interval time. Copy bytes count the region once.
+These are payload estimates without compression, reads and writes on the bus, or measured bandwidth.
+With `PS2X_RHI_STATS=1`, the ring lines show total chunk lengths, oversized chunks unused in their
+ring's current frame, peak bytes used per frame including alignment, and interval allocation churn.
+The copy and ring counters are reported under `whole_log_only`.
 
 ### Submission and upload accounting
 

@@ -3,7 +3,7 @@
 
     python3 tools/metal_report.py build/phase0/native.csv --log build/run/phase0-native.log --from 10 --to 30
 
-The time filter applies to CSV samples and traced host-frame starts on the game clock.
+The time filter applies to CSV samples, Metal summary samples and traced host starts on the game clock.
 Printed interval totals always describe the whole log.
 """
 import argparse
@@ -90,6 +90,11 @@ BINDINGS = re.compile(r"\[metal-bindings\] pipeline=(\d+)/(\d+) vertex=(\d+)/(\d
 SPINS = re.compile(r"\[gs-spin\] (producer|consumer|drain) attempts=(\d+) spin_ready=(\d+) lock_ready=(\d+) sleeps=(\d+)")
 TARGET_POOLS = re.compile(r"\[gs-target\] pools color_bytes=(\d+) depth_bytes=(\d+) resolve_bytes=(\d+) spare_bytes=(\d+) "
                           r"spares=(\d+) color_allocations=(\d+) spare_reuses=(\d+) spare_evictions=(\d+)")
+TARGET_EFFECTS = re.compile(r"\[gs-target\] effects seconds=(\d+\.\d+) history_copies=(\d+) history_largest=(\d+)x(\d+) "
+                            r"history_copy_bytes=(\d+) frame_copy_bytes=(\d+) history_retained_bytes=(\d+) "
+                            r"trails_surface_bytes=(\d+) trails_writeback_bytes=(\d+)(?:\r?\n)?$")
+METAL_RINGS = re.compile(r"\[rhi\] metal rings retained_bytes=(\d+) idle_oversize_bytes=(\d+) peak_frame_used_bytes=(\d+) "
+                         r"allocations=(\d+) allocated_bytes=(\d+)(?:\r?\n)?$")
 
 TRACE_PREFIX = "[metal-trace] "
 HOST_TIMES = ("semaphore_ns", "command_ns", "drawable_ns", "readback_ns", "commit_ns", "library_ns", "pipeline_ns")
@@ -98,6 +103,84 @@ HOST_COUNTS = ("buffers", "dropped", "command_failures", "libraries", "pipeline_
 HOST_FIELDS = ("id", "start_ns", "game_epoch_ns", "close_ns", "sample_mask", *HOST_COUNTS, *HOST_TIMES)
 VIEWS = {"drawable", "offscreen", "no_drawable", "shutdown"}
 BUFFER_STATUSES = {"ok", "missing_time", "failed", "no_buffer"}
+
+SUMMARY_PREFIX = "[metal-summary] "
+THERMAL_STATES = ("nominal", "fair", "serious", "critical")
+SUMMARY_GS = re.compile(r"gs scale=(\d+) native=([01]) msaa_requested=([1248]) anisotropy=(\d+) trails_blur=([01])")
+SUMMARY_SAMPLE = re.compile(
+    r"sample now_ns=(\d+) game_epoch_ns=(\d+) thermal=(nominal|fair|serious|critical|unknown) cpu_ns=(\d+|-1) "
+    r"allocated_bytes=(\d+) recommended_bytes=(\d+) view=(drawable|no_drawable|offscreen) surface=(\d+)x(\d+) "
+    r"vsync=([01]|-1) sample_mask=(\d+)")
+
+
+def metal_summary(lines, start=None, end=None):
+    gs_settings, samples, transitions = [], [], []
+    malformed = resets = cpu_resets = 0
+    last = None
+    for line in lines:
+        _, prefix, record = line.partition(SUMMARY_PREFIX)
+        if not prefix:
+            continue
+        if line.endswith("\n"):
+            gs = SUMMARY_GS.fullmatch(record.rstrip())
+            if gs:
+                scale, native, msaa, aniso, blur = map(int, gs.groups())
+                gs_settings.append(dict(scale=scale, native=bool(native), msaa_requested=msaa, anisotropy=aniso,
+                                        trails_blur=bool(blur)))
+                continue
+            match = SUMMARY_SAMPLE.fullmatch(record.rstrip())
+        else:
+            match = None
+        if not match:
+            malformed += 1
+            last = None
+            continue
+
+        now, epoch, thermal, cpu, allocated, recommended, view, width, height, vsync, mask = match.groups()
+        now, epoch, cpu, allocated, recommended, width, height, vsync, mask = map(
+            int, (now, epoch, cpu, allocated, recommended, width, height, vsync, mask))
+        if now <= 0 or epoch > now or mask > 15:
+            malformed += 1
+            last = None
+            continue
+
+        t = (now - epoch) / 1e9 if epoch else None
+        selected = ((start is None and end is None) or
+                    (t is not None and (start is None or t >= start) and (end is None or t <= end)))
+        state = None if thermal == "unknown" else thermal
+        cpu_rate = None
+        if last:
+            prev_now, prev_epoch, prev_state, prev_cpu, prev_selected = last
+            if now <= prev_now or (prev_epoch and epoch != prev_epoch):
+                resets += 1
+            elif selected and prev_selected:
+                if state and prev_state and state != prev_state:
+                    transitions.append(dict(t_s=t, previous=prev_state, current=state))
+                if prev_cpu >= 0 and cpu >= 0:
+                    if cpu < prev_cpu:
+                        cpu_resets += 1
+                    else:
+                        cpu_rate = (cpu - prev_cpu) / (now - prev_now)
+        last = now, epoch, state, cpu, selected
+        if selected:
+            samples.append(dict(t_s=t, thermal=state, cpu_s_per_wall_s=cpu_rate, allocated_bytes=allocated,
+                                recommended_bytes=recommended or None, view=view, surface=[width, height] if width and height else None,
+                                vsync=bool(vsync) if vsync >= 0 else None,
+                                render_samples=[n for n in (1, 2, 4, 8) if mask & n] or None))
+
+    return {
+        "gs_settings": gs_settings,
+        "window": {
+            "samples": samples,
+            "thermal_transitions": transitions,
+            "peak_sampled_thermal": max((s["thermal"] for s in samples if s["thermal"]), key=THERMAL_STATES.index, default=None),
+            "peak_sampled_allocated_bytes": max((s["allocated_bytes"] for s in samples), default=None),
+            "peak_sampled_recommended_bytes": max((s["recommended_bytes"] for s in samples if s["recommended_bytes"]), default=None),
+            "peak_cpu_s_per_wall_s": max((s["cpu_s_per_wall_s"] for s in samples if s["cpu_s_per_wall_s"] is not None), default=None),
+            "cpu_counter_resets": cpu_resets,
+        },
+        "whole_summary_integrity": {"clock_resets": resets, "malformed_records": malformed},
+    }
 
 
 def read_trace(lines):
@@ -241,6 +324,26 @@ def log_summary(lines):
             for name, value in zip(("color_allocations", "spare_reuses", "spare_evictions"), m.groups()[5:]):
                 totals[name] = totals.get(name, 0) + int(value)
             pools["snapshots"] = pools.get("snapshots", 0) + 1
+        m = TARGET_EFFECTS.search(line)
+        if m:
+            seconds = float(m[1])
+            copies, width, height, history, visible, retained, trails, writeback = map(int, m.groups()[1:])
+            effects = out.setdefault("target_effects", {})
+            for name, value in (("reported_s", seconds), ("history_copies", copies), ("history_copy_bytes", history),
+                                ("frame_copy_bytes", visible), ("trails_writeback_bytes", writeback)):
+                effects[name] = effects.get(name, 0) + value
+            for name, value in (("peak_history_retained_bytes", retained), ("peak_trails_surface_bytes", trails)):
+                effects[name] = max(effects.get(name, 0), value)
+            old_width, old_height = effects.get("largest_history_copy", (0, 0))
+            if width * height > old_width * old_height:
+                effects["largest_history_copy"] = [width, height]
+        m = METAL_RINGS.search(line)
+        if m:
+            rings = out.setdefault("metal_upload_rings", {})
+            for name, value in zip(("peak_retained_bytes", "peak_idle_oversize_bytes", "peak_frame_used_bytes"), m.groups()[:3]):
+                rings[name] = max(rings.get(name, 0), int(value))
+            for name, value in zip(("allocation_count", "allocated_bytes"), m.groups()[3:]):
+                rings[name] = rings.get(name, 0) + int(value)
         m = BINDINGS.search(line)
         if m:
             counts = out.setdefault("metal_bindings", {})
@@ -276,6 +379,10 @@ def log_summary(lines):
         out["largest_observed_color_target_by_fbp"] = targets
     if "compare_probes" in out:
         out["compare_failed_probes"] = out["compare_probes"] - out["compare_matches"]
+    effects = out.get("target_effects")
+    if effects and effects["reported_s"] > 0:
+        for field in ("history_copy_bytes", "frame_copy_bytes", "trails_writeback_bytes"):
+            effects[f"{field}_per_s"] = effects[field] / effects["reported_s"]
     return out
 
 
@@ -296,6 +403,8 @@ def main():
                 trace = trace_summary(log, args.start, args.end)
                 if trace:
                     result["metal_trace"] = trace
+                log.seek(0)
+                result["metal_summary"] = metal_summary(log, args.start, args.end)
         print(json.dumps(result, indent=2, allow_nan=False))
     except (OSError, ValueError, KeyError) as exc:
         parser.error(f"cannot summarize recording ({exc})")

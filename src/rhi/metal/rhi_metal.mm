@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -204,18 +205,20 @@ namespace rhi
         {
             struct Chunk
             {
-                id<MTLBuffer> buffer;
+                id<MTLBuffer> buffer = nil;
                 size_t used = 0;
             };
             std::vector<Chunk> chunks;
             size_t current = 0;
+            size_t usedBytes = 0;
 
             void reset()
             {
                 for (Chunk &c : chunks)
                     c.used = 0;
                 current = 0;
-                // keep at most four chunks (32 MB) a frame between bursts
+                usedBytes = 0;
+                // Keep at most four chunks per ring. A single large upload can exceed kRingChunk.
                 if (chunks.size() > 4u)
                     chunks.resize(4u);
             }
@@ -349,6 +352,16 @@ namespace rhi
                 m_adapterName = [[device name] UTF8String];
                 m_queue = [device newCommandQueueWithMaxCommandBufferCount:64];
                 m_frameSemaphore = dispatch_semaphore_create(kFrames);
+                if (!m_queue || !m_frameSemaphore)
+                {
+                    error = "could not create the Metal command queue or frame semaphore";
+                    return false;
+                }
+                if (const char *fault = std::getenv("PS2X_METAL_TEST_ALLOC_FAIL"))
+                {
+                    m_failRingAllocation = std::strcmp(fault, "ring") == 0;
+                    m_failReadbackAllocation = std::strcmp(fault, "readback") == 0;
+                }
                 m_debug = desc.debug;
                 m_stats = std::getenv("PS2X_RHI_STATS") != nullptr;
                 const char *trace = std::getenv("PS2X_METAL_TRACE");
@@ -357,6 +370,8 @@ namespace rhi
                     m_completions = std::make_shared<TraceCompletions>();
                     metalTrace::enabled = true;
                 }
+                if (const char *summary = std::getenv("PS2X_METAL_SUMMARY"); summary && *summary == '1')
+                    metalTrace::summaryEnabled = true;
                 if (const char *bindings = std::getenv("PS2X_METAL_BIND_STATS"); bindings && *bindings == '1')
                     m_bindings = std::make_unique<BindingTrace>();
                 const char *eager = std::getenv("PS2X_METAL_EAGER_CLEAR");
@@ -391,12 +406,18 @@ namespace rhi
                 td.storageMode = MTLStorageModeShared;
                 td.usage = MTLTextureUsageShaderRead;
                 m_dummyTexture = [device newTextureWithDescriptor:td];
-                const uint32_t black = 0;
-                [m_dummyTexture replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&black bytesPerRow:4];
                 MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
                 m_defaultSampler = [device newSamplerStateWithDescriptor:sd];
                 m_zeroBuffer = [device newBufferWithLength:4096 options:MTLResourceStorageModeShared];
-                std::memset([m_zeroBuffer contents], 0, 4096);
+                void *zeros = [m_zeroBuffer contents];
+                if (!m_dummyTexture || !m_defaultSampler || !zeros || (!m_layer && !m_offscreenBack))
+                {
+                    error = "could not allocate Metal initialization resources";
+                    return false;
+                }
+                const uint32_t black = 0;
+                [m_dummyTexture replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&black bytesPerRow:4];
+                std::memset(zeros, 0, 4096);
                 return true;
             }
 
@@ -424,10 +445,12 @@ namespace rhi
                     m_completions->drain();
                     metalTrace::enabled = false;
                 }
+                metalTrace::summaryEnabled = false;
             }
 
             Backend backend() const override { return Backend::Metal; }
             const std::string &adapterName() const override { return m_adapterName; }
+            const char *failure() const override { return m_failure; }
 
             static int gpuIdOf(id<MTLDevice> d)
             {
@@ -527,9 +550,13 @@ namespace rhi
                 id<MTLBuffer> buf;
                 size_t offset;
                 uint8_t *dst = ringAlloc(row * height, buf, offset);
+                if (!dst)
+                    return;
+                id<MTLBlitCommandEncoder> blit = blitEncoder(true);
+                if (!blit)
+                    return;
                 for (uint32_t r = 0; r < height; ++r)
                     std::memcpy(dst + r * row, static_cast<const uint8_t *>(data) + static_cast<size_t>(r) * pitch, row);
-                id<MTLBlitCommandEncoder> blit = blitEncoder();
                 [blit copyFromBuffer:buf
                            sourceOffset:offset
                       sourceBytesPerRow:row
@@ -546,14 +573,28 @@ namespace rhi
                              uint32_t rowPitch) override
             {
                 auto &t = static_cast<MtlTexture &>(texture);
-                if (!width || !height || t.desc().samples > 1u)
+                if (m_failure || !width || !height || t.desc().samples > 1u)
                     return false;
                 if (m_completions)
                     ++m_trace.readbacks;
                 const uint32_t bpp = bytesPerPixel(t.desc().format);
                 const size_t row = static_cast<size_t>(width) * bpp;
-                id<MTLBuffer> staging = [m_device newBufferWithLength:row * height options:MTLResourceStorageModeShared];
+                // The CPU still reads this buffer after flushAndWait releases the command buffer.
+                __attribute__((objc_precise_lifetime)) id<MTLBuffer> staging = nil;
+                if (!m_failReadbackAllocation)
+                    staging = [m_device newBufferWithLength:row * height options:MTLResourceStorageModeShared];
+                m_failReadbackAllocation = false;
+                const uint8_t *src = static_cast<const uint8_t *>([staging contents]);
+                if (!src)
+                {
+                    if (!m_readbackFailureReported)
+                        std::fprintf(stderr, "[rhi] metal: could not allocate readback staging buffer\n");
+                    m_readbackFailureReported = true;
+                    return false;
+                }
                 id<MTLBlitCommandEncoder> blit = blitEncoder();
+                if (!blit)
+                    return false;
                 [blit copyFromTexture:t.texture
                                  sourceSlice:0
                                  sourceLevel:0
@@ -563,9 +604,9 @@ namespace rhi
                            destinationOffset:0
                       destinationBytesPerRow:row
                     destinationBytesPerImage:row * height];
-                flushAndWait();
+                if (!flushAndWait())
+                    return false;
                 const uint32_t pitch = rowPitch ? rowPitch : static_cast<uint32_t>(row);
-                const uint8_t *src = static_cast<const uint8_t *>([staging contents]);
                 for (uint32_t r = 0; r < height; ++r)
                     std::memcpy(static_cast<uint8_t *>(out) + static_cast<size_t>(r) * pitch, src + r * row, row);
                 return true;
@@ -648,7 +689,8 @@ namespace rhi
                     rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
                     rp.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
                 }
-                ensureCommandBuffer();
+                if (!ensureCommandBuffer())
+                    return false;
                 if (m_completions)
                 {
                     ++m_trace.resolves;
@@ -708,12 +750,15 @@ namespace rhi
                         std::memcpy(b->shadow.data(), data, desc.size);
                     return b;
                 }
-                b->buffer = data ? [m_device newBufferWithBytes:data length:size options:MTLResourceStorageModeShared]
-                                 : [m_device newBufferWithLength:size options:MTLResourceStorageModeShared];
-                if (!b->buffer)
+                const size_t storageSize = (size + 3u) & ~size_t(3); // static blits must be four-byte aligned
+                b->buffer = [m_device newBufferWithLength:storageSize options:MTLResourceStorageModeShared];
+                auto *dst = static_cast<uint8_t *>([b->buffer contents]);
+                if (!dst)
                     return nullptr;
-                if (!data)
-                    std::memset([b->buffer contents], 0, size);
+                const size_t initialBytes = data ? desc.size : 0;
+                if (initialBytes)
+                    std::memcpy(dst, data, initialBytes);
+                std::memset(dst + initialBytes, 0, storageSize - initialBytes);
                 if (desc.name)
                     b->buffer.label = nsString(desc.name);
                 return b;
@@ -721,12 +766,15 @@ namespace rhi
 
             void updateBuffer(Buffer &buffer, const void *data, size_t size) override
             {
+                if (m_failure)
+                    return;
                 auto &b = static_cast<MtlBuffer &>(buffer);
                 size = std::min(size, b.desc().size);
                 if (b.desc().dynamic)
                 {
                     std::memcpy(b.shadow.data(), data, size);
-                    placeBuffer(b, size);
+                    if (!placeBuffer(b, size))
+                        return;
                     m_uploadBytes += size;
                     markBufferRebind(&b);
                     return;
@@ -734,8 +782,16 @@ namespace rhi
                 // a static buffer: in command order (D3D's UpdateSubresource)
                 id<MTLBuffer> src;
                 size_t offset;
-                std::memcpy(ringAlloc(size, src, offset), data, size);
-                [blitEncoder() copyFromBuffer:src sourceOffset:offset toBuffer:b.buffer destinationOffset:0 size:(size + 3u) & ~size_t(3)];
+                const size_t alignedSize = (size + 3u) & ~size_t(3);
+                uint8_t *dst = ringAlloc(alignedSize, src, offset);
+                if (!dst)
+                    return;
+                id<MTLBlitCommandEncoder> blit = blitEncoder(true);
+                if (!blit)
+                    return;
+                std::memcpy(dst, data, size);
+                std::memset(dst + size, 0, alignedSize - size);
+                [blit copyFromBuffer:src sourceOffset:offset toBuffer:b.buffer destinationOffset:0 size:alignedSize];
                 m_uploadBytes += size;
             }
 
@@ -897,7 +953,8 @@ namespace rhi
             {
                 if (m_inPass)
                     endPass();
-                ensureCommandBuffer();
+                if (!ensureCommandBuffer())
+                    return;
                 m_pass = pass;
                 m_inPass = true;
                 m_passStarted = false;
@@ -1039,14 +1096,18 @@ namespace rhi
                 const size_t indexSize = m_index32 ? 4u : 2u;
                 id<MTLBuffer> buf;
                 size_t offset;
-                resolveBuffer(*m_indexBuffer, buf, offset);
+                if (!resolveBuffer(*m_indexBuffer, buf, offset))
+                    return;
                 offset += static_cast<size_t>(firstIndex) * indexSize;
                 if (offset & 3u) // Metal wants a 4-byte aligned index offset: those indices again, aligned
                 {
                     const uint8_t *src = static_cast<const uint8_t *>([buf contents]) + offset;
                     id<MTLBuffer> aligned;
                     size_t at;
-                    std::memcpy(ringAlloc(indexCount * indexSize, aligned, at), src, indexCount * indexSize);
+                    uint8_t *dst = ringAlloc(indexCount * indexSize, aligned, at);
+                    if (!dst)
+                        return;
+                    std::memcpy(dst, src, indexCount * indexSize);
                     buf = aligned;
                     offset = at;
                 }
@@ -1087,7 +1148,8 @@ namespace rhi
             {
                 if (m_inPass)
                     endPass();
-                ensureCommandBuffer();
+                if (!ensureCommandBuffer())
+                    return; // the destructor retires an open frame without presenting it
                 endEncoders();
                 if (m_layer)
                 {
@@ -1104,6 +1166,8 @@ namespace rhi
                 commitCommandBuffer("present", m_frameSemaphore);
                 if (m_completions)
                     reportTrace(m_layer ? (m_drawable ? "drawable" : "no_drawable") : "offscreen");
+                if (metalTrace::summaryEnabled)
+                    reportSummary();
                 m_cmd = nil;
                 m_drawable = nil;
                 m_frameOpen = false;
@@ -1156,10 +1220,12 @@ namespace rhi
                 m_offscreenBack.label = @"back buffer (offscreen)";
             }
 
-            void ensureCommandBuffer()
+            bool ensureCommandBuffer()
             {
+                if (m_failure)
+                    return false;
                 if (m_cmd)
-                    return;
+                    return true;
                 if (!m_frameOpen)
                 {
                     // at most kFrames frames in flight: the ring of the frame kFrames ago is free once it has passed
@@ -1176,8 +1242,13 @@ namespace rhi
                 }
                 metalTrace::TimedStage timing(metalTrace::Stage::CommandBuffer, m_completions ? &m_trace.commandNs : nullptr);
                 m_cmd = [m_queue commandBuffer];
-                if (m_completions && !m_cmd)
-                    ++m_trace.commandFailures;
+                if (!m_cmd)
+                {
+                    if (m_completions)
+                        ++m_trace.commandFailures;
+                    m_failure = "could not acquire a Metal command buffer";
+                }
+                return m_cmd != nil;
             }
 
             void endRendering()
@@ -1274,9 +1345,41 @@ namespace rhi
                 m_completions->drain();
             }
 
-            id<MTLBlitCommandEncoder> blitEncoder()
+            void reportSummary()
             {
-                ensureCommandBuffer();
+                const uint64_t now = metalTrace::nowNs();
+                if (m_summaryLastNs && now - m_summaryLastNs < 5'000'000'000ull)
+                    return;
+                m_summaryLastNs = now;
+
+                const char *thermal = "unknown";
+                switch ([[NSProcessInfo processInfo] thermalState])
+                {
+                case NSProcessInfoThermalStateNominal: thermal = "nominal"; break;
+                case NSProcessInfoThermalStateFair: thermal = "fair"; break;
+                case NSProcessInfoThermalStateSerious: thermal = "serious"; break;
+                case NSProcessInfoThermalStateCritical: thermal = "critical"; break;
+                }
+                timespec cpu{};
+                const long long cpuNs = clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu) == 0
+                                            ? cpu.tv_sec * 1'000'000'000ll + cpu.tv_nsec : -1;
+                id<MTLTexture> surface = m_layer ? m_drawable.texture : m_offscreenBack;
+                const auto number = [](uint64_t value) { return static_cast<unsigned long long>(value); };
+                std::fprintf(stderr, "[metal-summary] sample now_ns=%llu game_epoch_ns=%llu thermal=%s cpu_ns=%lld "
+                                     "allocated_bytes=%llu recommended_bytes=%llu view=%s surface=%llux%llu "
+                                     "vsync=%d sample_mask=%u\n",
+                             number(now), number(metalTrace::gameEpochNs), thermal, cpuNs,
+                             number(m_device.currentAllocatedSize), number(m_device.recommendedMaxWorkingSetSize),
+                             m_layer ? (surface ? "drawable" : "no_drawable") : "offscreen",
+                             number(surface.width), number(surface.height),
+                             m_layer ? int(m_layer.displaySyncEnabled) : -1, m_summarySampleMask);
+                m_summarySampleMask = 0;
+            }
+
+            id<MTLBlitCommandEncoder> blitEncoder(bool requiredUpload = false)
+            {
+                if (!ensureCommandBuffer())
+                    return nil;
                 if (m_enc)
                 {
                     endRendering();
@@ -1285,15 +1388,19 @@ namespace rhi
                         ++m_trace.suspensions;
                 }
                 if (!m_blit)
+                {
                     m_blit = [m_cmd blitCommandEncoder];
+                    if (!m_blit && requiredUpload)
+                        m_failure = "could not create a Metal upload blit encoder";
+                }
                 return m_blit;
             }
 
             // everything encoded so far, run to the end (readbacks); the frame goes on in a new command buffer
-            void flushAndWait()
+            bool flushAndWait()
             {
                 if (!m_cmd)
-                    return;
+                    return false;
                 endEncoders();
                 commitCommandBuffer("split", nullptr);
                 {
@@ -1302,13 +1409,15 @@ namespace rhi
                 }
                 if (m_completions)
                     m_completions->drain();
+                const bool completed = m_cmd.status == MTLCommandBufferStatusCompleted;
                 m_cmd = nil;
-                ensureCommandBuffer();
+                return completed;
             }
 
             void clearNew(MtlTexture &t)
             {
-                ensureCommandBuffer();
+                if (!ensureCommandBuffer())
+                    return;
                 if (m_completions)
                 {
                     m_trace.sampleMask |= [t.texture sampleCount];
@@ -1332,16 +1441,22 @@ namespace rhi
                     rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
                     rp.colorAttachments[0].storeAction = MTLStoreActionStore;
                 }
-                [[m_cmd renderCommandEncoderWithDescriptor:rp] endEncoding];
+                id<MTLRenderCommandEncoder> enc = [m_cmd renderCommandEncoderWithDescriptor:rp];
+                if (!enc)
+                    m_failure = "could not create a Metal clear encoder";
+                [enc endEncoding];
             }
 
             bool startRendering()
             {
+                if (m_failure)
+                    return false;
                 if (m_enc)
                     return true;
                 if (!m_inPass || m_passSkip || (!m_passColor && !m_passDepth))
                     return false;
-                ensureCommandBuffer();
+                if (!ensureCommandBuffer())
+                    return false;
                 if (m_blit)
                 {
                     [m_blit endEncoding];
@@ -1365,8 +1480,15 @@ namespace rhi
                     rp.depthAttachment.storeAction = MTLStoreActionStore;
                 }
                 m_enc = [m_cmd renderCommandEncoderWithDescriptor:rp];
+                if (!m_enc)
+                {
+                    m_failure = "could not create a Metal render encoder";
+                    return false;
+                }
                 if (m_completions)
                     m_trace.sampleMask |= m_passSamples;
+                if (metalTrace::summaryEnabled)
+                    m_summarySampleMask |= m_passSamples;
                 if (m_pass.name)
                     m_enc.label = nsString(m_pass.name);
                 m_passStarted = true;
@@ -1417,7 +1539,8 @@ namespace rhi
                     {
                         id<MTLBuffer> buf;
                         size_t offset;
-                        resolveBuffer(*m_vertexBuffer, buf, offset);
+                        if (!resolveBuffer(*m_vertexBuffer, buf, offset))
+                            return false;
                         offset += m_vertexOffset;
                         if (m_bindings && m_enc)
                             m_bindings->encoder.vertex.record({buf, offset}, m_bindings->vertex);
@@ -1431,8 +1554,8 @@ namespace rhi
                         continue;
                     id<MTLBuffer> buf = m_zeroBuffer;
                     size_t offset = 0;
-                    if (m_constants[slot])
-                        resolveBuffer(*m_constants[slot], buf, offset);
+                    if (m_constants[slot] && !resolveBuffer(*m_constants[slot], buf, offset))
+                        return false;
                     if (m_bindings && m_enc)
                         m_bindings->encoder.constants[slot].record({buf, offset}, m_bindings->constants);
                     [m_enc setVertexBuffer:buf offset:offset atIndex:slot];
@@ -1461,15 +1584,19 @@ namespace rhi
 
             uint8_t *ringAlloc(size_t size, __strong id<MTLBuffer> &buffer, size_t &offset)
             {
-                ensureCommandBuffer();
+                if (!ensureCommandBuffer())
+                    return nullptr;
                 Ring &ring = m_rings[m_frameIndex];
                 size = std::max<size_t>(size, 4u);
                 while (ring.current < ring.chunks.size())
                 {
                     Ring::Chunk &c = ring.chunks[ring.current];
                     const size_t at = (c.used + kRingAlign - 1u) & ~(kRingAlign - 1u);
-                    if (at + size <= [c.buffer length])
+                    const size_t length = [c.buffer length];
+                    if (at <= length && size <= length - at)
                     {
+                        if (m_stats)
+                            ring.usedBytes += at + size - c.used;
                         c.used = at + size;
                         buffer = c.buffer;
                         offset = at;
@@ -1478,40 +1605,59 @@ namespace rhi
                     ++ring.current;
                 }
                 Ring::Chunk c;
-                c.buffer = [m_device newBufferWithLength:std::max(kRingChunk, size) options:MTLResourceStorageModeShared];
+                if (!m_failRingAllocation || m_frameSerial == 1)
+                    c.buffer = [m_device newBufferWithLength:std::max(kRingChunk, size) options:MTLResourceStorageModeShared];
+                auto *dst = static_cast<uint8_t *>([c.buffer contents]);
+                if (!dst)
+                {
+                    m_failure = "could not allocate a Metal upload ring chunk";
+                    return nullptr;
+                }
                 c.buffer.label = @"upload ring";
                 c.used = size;
                 ring.chunks.push_back(c);
                 ring.current = ring.chunks.size() - 1u;
+                if (m_stats)
+                {
+                    ring.usedBytes += size;
+                    ++m_statRingAllocations;
+                    m_statRingAllocatedBytes += [c.buffer length];
+                }
                 buffer = c.buffer;
                 offset = 0;
-                return static_cast<uint8_t *>([c.buffer contents]);
+                return dst;
             }
 
-            void placeBuffer(MtlBuffer &b, size_t size)
+            bool placeBuffer(MtlBuffer &b, size_t size)
             {
                 id<MTLBuffer> buf;
                 size_t offset;
                 // constant buffers whole (the shader may read past what was written), others what was written
                 const size_t bytes = b.desc().usage == BufferUsage::Constant ? b.shadow.size() : std::max<size_t>(size, 4u);
-                std::memcpy(ringAlloc(bytes, buf, offset), b.shadow.data(), std::min(bytes, b.shadow.size()));
+                uint8_t *dst = ringAlloc(bytes, buf, offset);
+                if (!dst)
+                    return false;
+                std::memcpy(dst, b.shadow.data(), std::min(bytes, b.shadow.size()));
                 b.placed = buf;
                 b.placedOffset = offset;
                 b.placedFrame = m_frameSerial;
+                return true;
             }
 
-            void resolveBuffer(MtlBuffer &b, __strong id<MTLBuffer> &buf, size_t &offset)
+            bool resolveBuffer(MtlBuffer &b, __strong id<MTLBuffer> &buf, size_t &offset)
             {
                 if (!b.desc().dynamic)
                 {
                     buf = b.buffer;
                     offset = 0;
-                    return;
+                    return true;
                 }
-                if (b.placedFrame != m_frameSerial) // drawn again in a later frame without an update: copied again
-                    placeBuffer(b, b.shadow.size());
+                // A later frame needs its own copy of the buffer.
+                if (b.placedFrame != m_frameSerial && !placeBuffer(b, b.shadow.size()))
+                    return false;
                 buf = b.placed;
                 offset = b.placedOffset;
+                return true;
             }
 
             void markBufferRebind(MtlBuffer *b)
@@ -1532,6 +1678,7 @@ namespace rhi
                 m_drawsThisFrame = m_suspendsThisFrame = m_passesThisFrame = 0;
                 if (!m_stats)
                     return;
+                m_statRingPeakUsed = std::max(m_statRingPeakUsed, m_rings[m_frameIndex].usedBytes);
                 const auto now = std::chrono::steady_clock::now();
                 if (m_statStart.time_since_epoch().count() == 0)
                     m_statStart = now;
@@ -1549,6 +1696,19 @@ namespace rhi
                 if (m_resolveInit)
                     std::fprintf(stderr, "[rhi] metal: %llu resolve allocation clears avoided in this interval\n",
                                  static_cast<unsigned long long>(m_resolveClearsAvoided));
+                size_t retained = 0, idleOversize = 0;
+                for (const Ring &ring : m_rings)
+                    for (const Ring::Chunk &chunk : ring.chunks)
+                    {
+                        const size_t bytes = [chunk.buffer length];
+                        retained += bytes;
+                        if (!chunk.used && bytes > kRingChunk)
+                            idleOversize += bytes;
+                    }
+                std::fprintf(stderr, "[rhi] metal rings retained_bytes=%zu idle_oversize_bytes=%zu peak_frame_used_bytes=%zu "
+                                     "allocations=%zu allocated_bytes=%zu\n",
+                             retained, idleOversize, m_statRingPeakUsed, m_statRingAllocations, m_statRingAllocatedBytes);
+                m_statRingPeakUsed = m_statRingAllocations = m_statRingAllocatedBytes = 0;
                 m_resolveClearsAvoided = 0;
                 m_uploadBytes = 0;
                 m_statStart = now;
@@ -1564,6 +1724,8 @@ namespace rhi
             id<MTLBuffer> m_zeroBuffer = nil;
             dispatch_semaphore_t m_frameSemaphore = nullptr;
             std::string m_adapterName;
+            const char *m_failure = nullptr;
+            bool m_failRingAllocation = false, m_failReadbackAllocation = false, m_readbackFailureReported = false;
             bool m_debug = false;
             bool m_stats = false;
             bool m_eagerClear = false;
@@ -1581,6 +1743,8 @@ namespace rhi
             std::unique_ptr<BindingTrace> m_bindings;
             TraceFrame m_trace;
             uint64_t m_lastTraceSerial = 0;
+            uint64_t m_summaryLastNs = 0;
+            unsigned m_summarySampleMask = 0;
 
             // the frame
             id<MTLCommandBuffer> m_cmd = nil;
@@ -1616,6 +1780,7 @@ namespace rhi
             // PS2X_RHI_STATS
             uint64_t m_drawsThisFrame = 0, m_suspendsThisFrame = 0, m_passesThisFrame = 0;
             uint64_t m_statFrames = 0, m_statDraws = 0, m_statSuspends = 0, m_statPasses = 0;
+            size_t m_statRingPeakUsed = 0, m_statRingAllocations = 0, m_statRingAllocatedBytes = 0;
             double m_uploadBytes = 0.0;
             std::chrono::steady_clock::time_point m_statStart{};
         };

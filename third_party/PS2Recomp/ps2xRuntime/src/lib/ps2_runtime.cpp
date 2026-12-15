@@ -3258,7 +3258,7 @@ void PS2Runtime::HandleIntegerOverflow(R5900Context *ctx)
     raiseCop0Exception(ctx, EXCEPTION_INTEGER_OVERFLOW);
 }
 
-void PS2Runtime::run()
+int PS2Runtime::run() // [gta-recomp] return a nonzero status on a fatal renderer error
 {
     m_stopRequested.store(false, std::memory_order_relaxed);
     ps2_stubs::resetSifState();
@@ -3284,32 +3284,37 @@ void PS2Runtime::run()
         present::updatePicture(frameTex, blank.data());
     }
     present::Picture shownTex = frameTex; // [gta-recomp] what the window shows (frameTex or another renderer's)
+    const char *renderFailure = present::device()->failure(); // [gta-recomp] no guest thread to join on startup failure
 
     std::atomic<bool> gameThreadFinished{false};
 
-    ps2x::Thread gameThread(ps2x::kGuestThreadStack, true, [&]()
-                           {
-        ThreadNaming::SetCurrentThreadName("GameThread");
-        try
-        {
-            m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
-            m_eeScheduler->run();
-            uint32_t pc = m_debugPc.load(std::memory_order_relaxed);
-            RUNTIME_LOG("Game thread returned. PC=0x" << std::hex << pc
-                      << " RA=0x" << static_cast<uint32_t>(_mm_extract_epi32(m_cpuContext.r[31], 0)) << std::dec << std::endl);
-        }
-        catch (const std::exception &e)
-        {
-            std::cerr << "Error during program execution: " << e.what() << std::endl;
-        }
-        catch (...)
-        {
-            std::cerr << "Error during program execution: unknown exception" << std::endl;
-        }
-        gameThreadFinished.store(true, std::memory_order_release); });
+    ps2x::Thread gameThread;
+    if (!renderFailure) // [gta-recomp]
+    {
+        gameThread = ps2x::Thread(ps2x::kGuestThreadStack, true, [&] {
+            ThreadNaming::SetCurrentThreadName("GameThread");
+            try
+            {
+                m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);
+                m_eeScheduler->run();
+                uint32_t pc = m_debugPc.load(std::memory_order_relaxed);
+                RUNTIME_LOG("Game thread returned. PC=0x" << std::hex << pc
+                          << " RA=0x" << static_cast<uint32_t>(_mm_extract_epi32(m_cpuContext.r[31], 0)) << std::dec << std::endl);
+            }
+            catch (const std::exception &e)
+            {
+                std::cerr << "Error during program execution: " << e.what() << std::endl;
+            }
+            catch (...)
+            {
+                std::cerr << "Error during program execution: unknown exception" << std::endl;
+            }
+            gameThreadFinished.store(true, std::memory_order_release);
+        });
+    }
 
     uint64_t tick = 0;
-    while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
+    while (!renderFailure && !isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
         PS2_IF_AGRESSIVE_LOGS({
             tick++;
@@ -3362,6 +3367,8 @@ void PS2Runtime::run()
         const bool spikeLead = platform::frameLeadRan();
         if (rhi::metalTrace::enabled) // [gta-recomp] same monotonic origin as the game CSV on macOS
             rhi::metalTrace::begin(ps2perf::recordingEpochNs());
+        else if (rhi::metalTrace::summaryEnabled) // [gta-recomp] share the clock without starting the frame trace
+            rhi::metalTrace::gameEpochNs = ps2perf::recordingEpochNs();
         platform::pumpEvents(); // [gta-recomp]
         // [gta-recomp] host-paced game frames start on fresh input (ps2_present.h): here, unless the frame lead started
         // this one already, early enough to be ready now (below)
@@ -3378,6 +3385,8 @@ void PS2Runtime::run()
         const auto uploadStart = ps2x::hostNow();
         rhi::metalTrace::advance(rhi::metalTrace::Stage::Upload); // [gta-recomp]
         UploadFrame(frameTex, shownTex, this, presentWidth, presentHeight);
+        if ((renderFailure = present::device()->failure())) // [gta-recomp]
+            break;
         rhi::metalTrace::advance(rhi::metalTrace::Stage::Overlay); // [gta-recomp]
         spikeT[2] = SpikeClock::now();
         if (spikeMs > 0.0)
@@ -3468,6 +3477,8 @@ void PS2Runtime::run()
         spikeT[3] = SpikeClock::now();
         rhi::metalTrace::advance(rhi::metalTrace::Stage::Window); // [gta-recomp]
         present::drawWindow(shownTex, srcWidth, srcHeight, aspect, windowWidth, windowHeight, frameAspect);
+        if ((renderFailure = present::device()->failure())) // [gta-recomp] skip captures and presentation of this frame
+            break;
         rhi::metalTrace::advance(rhi::metalTrace::Stage::Capture); // [gta-recomp]
         spikeT[4] = SpikeClock::now();
 
@@ -3540,6 +3551,8 @@ void PS2Runtime::run()
         present::setFrameInputTime(gsHwShownInputNs()); // [gta-recomp] input-to-screen delay (PS2X_RHI_STATS)
         rhi::metalTrace::advance(rhi::metalTrace::Stage::Present); // [gta-recomp]
         present::present();
+        if ((renderFailure = present::device()->failure())) // [gta-recomp] includes errors during capture and submission
+            break;
         rhi::metalTrace::advance(rhi::metalTrace::Stage::Pace); // [gta-recomp]
         spikeT[5] = SpikeClock::now();
         if (spikeMs > 0.0)
@@ -3588,6 +3601,8 @@ void PS2Runtime::run()
         }
     }
 
+    if (renderFailure) // [gta-recomp]
+        std::fprintf(stderr, "[rhi] fatal: %s\n", renderFailure);
     requestStop();
     if (gameThread.joinable())
     {
@@ -3610,4 +3625,5 @@ void PS2Runtime::run()
     platform::shutdown();
 
     RUNTIME_LOG("[run] exiting loop");
+    return renderFailure ? 1 : 0;
 }

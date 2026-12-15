@@ -283,6 +283,8 @@ namespace rhi
 
         virtual Backend backend() const = 0;
         virtual const std::string &adapterName() const = 0;
+        // A fatal submission error. The host stops rendering and performs normal shutdown.
+        virtual const char *failure() const { return nullptr; }
 
         // ---- resources --------------------------------------------------------------------------------------------
         // `data`: initial contents, rows top-down, `rowPitch` bytes apart (0 = tightly packed).

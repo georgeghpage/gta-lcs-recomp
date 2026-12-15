@@ -226,14 +226,14 @@ int main(int argc, char *argv[])
             return 1;
         }
 
-        runtime.run();
+        const int result = runtime.run(); // [gta-recomp] propagate fatal renderer errors
 
 #ifdef _DEBUG
         ps2_log::print_saved_location();
 #endif
         std::cout.flush();
         std::cerr.flush();
-        std::_Exit(0);
+        std::_Exit(result);
     }
     catch (const std::exception &e)
     {

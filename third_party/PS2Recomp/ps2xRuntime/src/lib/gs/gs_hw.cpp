@@ -1706,6 +1706,9 @@ namespace
             std::array<Color, 512> color{};
             std::map<uint32_t, unsigned> depthGrowth;
             unsigned colorAllocations = 0, spareReuses = 0, spareEvictions = 0;
+            unsigned historyCopies = 0;
+            uint32_t historyLargestW = 0, historyLargestH = 0;
+            uint64_t historyCopyBytes = 0, frameCopyBytes = 0, trailsWriteBackBytes = 0;
             std::chrono::steady_clock::time_point last = ps2x::hostNow();
         };
 
@@ -1769,9 +1772,20 @@ namespace
                                  "spares=%zu color_allocations=%u spare_reuses=%u spare_evictions=%u\n",
                          number(colorBytes), number(depthBytes), number(resolveBytes), number(spareBytes), m_spareTargets.size(),
                          trace.colorAllocations, trace.spareReuses, trace.spareEvictions);
+            uint64_t historyRetained = 0;
+            for (const auto &picture : m_blurHistory)
+                historyRetained += targetBytes(picture.tex.get());
+            std::fprintf(stderr, "[gs-target] effects seconds=%.6f history_copies=%u history_largest=%ux%u history_copy_bytes=%llu "
+                                 "frame_copy_bytes=%llu history_retained_bytes=%llu trails_surface_bytes=%llu trails_writeback_bytes=%llu\n",
+                         std::chrono::duration<double>(now - trace.last).count(),
+                         trace.historyCopies, trace.historyLargestW, trace.historyLargestH, number(trace.historyCopyBytes),
+                         number(trace.frameCopyBytes), number(historyRetained), number(targetBytes(m_postTrails.get())),
+                         number(trace.trailsWriteBackBytes));
             trace.color.fill({});
             trace.depthGrowth.clear();
             trace.colorAllocations = trace.spareReuses = trace.spareEvictions = 0;
+            trace.historyCopies = trace.historyLargestW = trace.historyLargestH = 0;
+            trace.historyCopyBytes = trace.frameCopyBytes = trace.trailsWriteBackBytes = 0;
             trace.last = now;
         }
 
@@ -2600,13 +2614,16 @@ namespace
         }
 
         // what the recorded chain leaves in the effect buffers (VRAM) for later readers: the native buffer, squeezed
-        void postWriteBack(rhi::Texture *native, uint32_t fbp, uint32_t fbw, uint32_t w, uint32_t h)
+        void postWriteBack(rhi::Texture *native, uint32_t fbp, uint32_t fbw, uint32_t w, uint32_t h, uint64_t *writeBytes = nullptr)
         {
             Rt &rt = rtFor(fbp, fbw, h, GrowthSource::Post);
             rt.dirty = true;
             traceWrite(rt, h);
-            blit(*native, {0.0f, 0.0f, 1.0f, 1.0f}, *rt.color, 0, 0, px(static_cast<float>(w), rt.scale.x), px(static_cast<float>(h), rt.scale.y),
-                 false, false);
+            const uint32_t width = px(static_cast<float>(w), rt.scale.x), height = px(static_cast<float>(h), rt.scale.y);
+            if (writeBytes)
+                *writeBytes += uint64_t(std::min(width, rt.color->desc().width)) *
+                               std::min(height, rt.color->desc().height) * rt.color->actualSamples() * 4u;
+            blit(*native, {0.0f, 0.0f, 1.0f, 1.0f}, *rt.color, 0, 0, width, height, false, false);
         }
 
         size_t nativePost(const Frame &f, size_t ci, bool log)
@@ -2694,6 +2711,17 @@ namespace
             }
             endPass();
             m_dev.copyTexture(*slot->tex, 0, 0, from, 0, 0, d.width, d.height);
+            if (m_targetTrace) // [gta-recomp] count the copy that was requested, including rows beyond the picture
+            {
+                auto &trace = *m_targetTrace;
+                ++trace.historyCopies;
+                trace.historyCopyBytes += uint64_t(d.width) * d.height * 4u;
+                if (uint64_t(d.width) * d.height > uint64_t(trace.historyLargestW) * trace.historyLargestH)
+                {
+                    trace.historyLargestW = d.width;
+                    trace.historyLargestH = d.height;
+                }
+            }
             slot->ns = pictureNs;
             slot->scale = src.scale;
         }
@@ -2782,6 +2810,8 @@ namespace
                 const uint32_t w = std::min(px(640.0f, dst.scale.x), std::min(dst.color->desc().width, from.desc().width));
                 const uint32_t h = std::min(px(448.0f, dst.scale.y), std::min(dst.color->desc().height, from.desc().height));
                 m_dev.copyTexture(*dst.color, 0, 0, from, 0, 0, w, h);
+                if (m_targetTrace) // [gta-recomp] adjacent single-sample display copy of the visible rectangle
+                    m_targetTrace->frameCopyBytes += uint64_t(w) * h * 4u;
                 dst.dirty = true;
                 traceWrite(dst, 448u);
                 if (log)
@@ -2936,7 +2966,7 @@ namespace
             if (tint)
                 postAdd(items, f, tint, nullptr, t, w, 512.0f, S);
             postRun(items, w, log, "trails", S);
-            postWriteBack(t, buffer, 8u, 512u, th);
+            postWriteBack(t, buffer, 8u, 512u, th, m_targetTrace ? &m_targetTrace->trailsWriteBackBytes : nullptr); // [gta-recomp]
             return tint ? 3u : 2u;
         }
 
@@ -5579,6 +5609,11 @@ namespace
                 m_rhi = std::make_unique<RhiExecutor>(device, m_scale, m_msaa, m_anisotropy);
                 std::fprintf(stderr, m_rhi->ready() ? "[gs-hw] renderer ready (%s), scale %ux\n" : "[gs-hw] renderer failed (%s)\n",
                              device.adapterName().c_str(), m_scale);
+                // [gta-recomp] The GS owns these settings. Metal reports the attachments and drawable it actually uses.
+                if (const char *e = std::getenv("PS2X_METAL_SUMMARY"); e && *e == '1' && device.backend() == rhi::Backend::Metal)
+                    std::fprintf(stderr, "[metal-summary] gs scale=%u native=%u msaa_requested=%u anisotropy=%u trails_blur=%u\n",
+                                 m_scale, unsigned(m_nativeFrame), m_msaa, m_anisotropy > 1u ? m_anisotropy : 0u,
+                                 unsigned(g_trailsBlur.load(std::memory_order_relaxed)));
             }
             if (!m_rhi->ready())
                 return false;

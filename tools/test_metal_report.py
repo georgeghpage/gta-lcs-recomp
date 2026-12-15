@@ -4,7 +4,7 @@ from io import StringIO
 from unittest.mock import patch
 
 import perf_report
-from metal_report import HOST_COUNTS, HOST_TIMES, frame_summary, log_summary, trace_summary
+from metal_report import HOST_COUNTS, HOST_TIMES, frame_summary, log_summary, metal_summary, trace_summary
 
 
 def host_frame(serial, start_ns, **extra):
@@ -18,6 +18,13 @@ def host_frame(serial, start_ns, **extra):
 def buffer(serial, ordinal=1, status="ok", start=20.0, end=20.002, kind="present"):
     return (f"[metal-trace] buffer frame={serial} ordinal={ordinal} kind={kind} status={status} "
             f"start={start} end={end}\n")
+
+
+def summary_sample(now_s, **extra):
+    values = dict(now_ns=now_s * 10**9, game_epoch_ns=10**9, thermal="nominal", cpu_ns=now_s * 10**9,
+                  allocated_bytes=250, recommended_bytes=500, view="drawable", surface="1920x1080", vsync=1, sample_mask=1)
+    values.update(extra)
+    return "[metal-summary] sample " + " ".join(f"{key}={value}" for key, value in values.items()) + "\n"
 
 
 class MetalReportTest(unittest.TestCase):
@@ -99,6 +106,48 @@ class MetalReportTest(unittest.TestCase):
         self.assertEqual(window["window"]["host_start_gap_ms"]["samples"], 0)
         self.assertEqual(window["whole_trace_integrity"]["frames"], 3)
 
+    def test_metal_summary_window_and_observed_peaks(self):
+        lines = [
+            "[metal-summary] gs scale=2 native=0 msaa_requested=4 anisotropy=0 trails_blur=1\n",
+            summary_sample(1, game_epoch_ns=0, allocated_bytes=900),
+            summary_sample(6), summary_sample(11, thermal="fair", allocated_bytes=350, cpu_ns=16 * 10**9, sample_mask=3),
+            summary_sample(16, thermal="serious", allocated_bytes=800),
+        ]
+        report = metal_summary(lines, 5, 10)
+        self.assertEqual(report["gs_settings"], [dict(scale=2, native=False, msaa_requested=4, anisotropy=0, trails_blur=True)])
+        window = report["window"]
+        first, second = window["samples"]
+        self.assertIsNone(first["cpu_s_per_wall_s"])
+        self.assertEqual(second["cpu_s_per_wall_s"], 2)
+        self.assertEqual(second["surface"], [1920, 1080])
+        self.assertEqual(second["render_samples"], [1, 2])
+        self.assertEqual(window["thermal_transitions"], [dict(t_s=10, previous="nominal", current="fair")])
+        self.assertEqual(window["peak_sampled_thermal"], "fair")
+        self.assertEqual(window["peak_sampled_allocated_bytes"], 350)
+        self.assertEqual(window["peak_sampled_recommended_bytes"], 500)
+
+    def test_metal_summary_unknowns_resets_and_truncated_tail(self):
+        report = metal_summary([
+            summary_sample(1, thermal="unknown", game_epoch_ns=0, cpu_ns=-1, recommended_bytes=0,
+                           view="no_drawable", surface="0x0", sample_mask=0, vsync=-1),
+            summary_sample(6), summary_sample(11, cpu_ns=2), summary_sample(16, cpu_ns=5 * 10**9),
+            summary_sample(21, game_epoch_ns=2 * 10**9, thermal="fair"),
+            summary_sample(4, game_epoch_ns=3 * 10**9, thermal="critical"),
+            summary_sample(9).rstrip("\n"),
+        ])
+        window = report["window"]
+        for key in ("t_s", "thermal", "cpu_s_per_wall_s", "recommended_bytes", "surface", "render_samples", "vsync"):
+            self.assertIsNone(window["samples"][0][key])
+        self.assertEqual(len(window["samples"]), 6)
+        self.assertEqual(window["cpu_counter_resets"], 1)
+        self.assertEqual(window["thermal_transitions"], [])
+        self.assertEqual(window["peak_sampled_thermal"], "critical")
+        self.assertEqual(report["whole_summary_integrity"], dict(clock_resets=2, malformed_records=1))
+        missing = metal_summary([])["window"]
+        self.assertEqual(missing["samples"], [])
+        self.assertIsNone(missing["peak_sampled_thermal"])
+        self.assertIsNone(missing["peak_cpu_s_per_wall_s"])
+
     def test_target_peak_includes_samples_without_summing_snapshots(self):
         result = log_summary([
             "[gs-hw] target fbp 0: 640x448 PS2 pixels, 640x448 texels (scale 1.00 x 1.00, 4 samples)",
@@ -127,6 +176,26 @@ class MetalReportTest(unittest.TestCase):
         self.assertEqual(result["snapshots"], 2)
         self.assertEqual(result["peak_snapshot"], dict(color_bytes=32, depth_bytes=128, resolve_bytes=8, spare_bytes=32, spares=2))
         self.assertEqual(result["interval_totals"], dict(color_allocations=3, spare_reuses=4, spare_evictions=3))
+
+    def test_effect_payload_rates_and_ring_churn(self):
+        result = log_summary([
+            "[gs-target] effects seconds=5.000000 history_copies=2 history_largest=20x10 history_copy_bytes=1600 "
+            "frame_copy_bytes=320 history_retained_bytes=1600 trails_surface_bytes=100 trails_writeback_bytes=120\n",
+            "[gs-target] effects seconds=5.000000 history_copies=1 history_largest=10x10 history_copy_bytes=400 "
+            "frame_copy_bytes=160 history_retained_bytes=400 trails_surface_bytes=200 trails_writeback_bytes=240\n",
+            "[rhi] metal rings retained_bytes=100 idle_oversize_bytes=50 peak_frame_used_bytes=20 allocations=2 allocated_bytes=100\n",
+            "[rhi] metal rings retained_bytes=180 idle_oversize_bytes=0 peak_frame_used_bytes=130 allocations=1 allocated_bytes=80\n",
+        ])
+        effects = result["target_effects"]
+        self.assertEqual(effects["history_copies"], 3)
+        self.assertEqual(effects["largest_history_copy"], [20, 10])
+        self.assertEqual(effects["history_copy_bytes_per_s"], 200)
+        self.assertEqual(effects["frame_copy_bytes_per_s"], 48)
+        self.assertEqual(effects["trails_writeback_bytes_per_s"], 36)
+        self.assertEqual(effects["peak_history_retained_bytes"], 1600)
+        self.assertEqual(effects["peak_trails_surface_bytes"], 200)
+        self.assertEqual(result["metal_upload_rings"], dict(peak_retained_bytes=180, peak_idle_oversize_bytes=50,
+                                                           peak_frame_used_bytes=130, allocation_count=3, allocated_bytes=180))
 
     def test_pending_compare_intervals(self):
         result = log_summary([

@@ -62,6 +62,12 @@ part of that check:
 - **Metal validation**: `MTL_DEBUG_LAYER=1` (add `MTL_DEBUG_LAYER_ERROR_MODE=nslog` to log instead of stopping).
   `PS2X_RHI_STATS=1` prints draws, passes, suspended passes and upload volume per frame every 5 s
   (`[rhi] metal per frame: ...`).
+- **Metal allocation checks on an authorized test host** use `PS2X_METAL_TEST_ALLOC_FAIL=ring` to fail
+  the first upload-ring chunk allocation after the initial frame. Expect one fatal renderer message
+  and exit status 1 after shutdown. On a separate run, set `PS2X_METAL_TEST_ALLOC_FAIL=readback`, take
+  a screenshot, check for the staging allocation warning and a failed capture, then take another
+  screenshot and confirm that the game and capture recover. Use Metal validation to check the submission
+  and shutdown paths. Unset the variable to restore ordinary allocation.
 - **Crashes**: SIGSEGV / SIGBUS / SIGILL / SIGFPE print `[crash]` lines with each frame as `module+offset (symbol)` and
   an `atos -o <module> -l <load address> <addresses>` line that gives files and lines (`src/debug/crash.cpp`). Or
   `lldb -- build/lcs <iso>`.

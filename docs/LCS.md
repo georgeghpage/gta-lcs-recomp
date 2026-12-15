@@ -73,6 +73,27 @@ draws and 60.00 FPS with p99 16.694 ms, worst 17.666 ms and zero underruns. Neit
 capture establishes effective MSAA, GPU duration, memory pressure or thermal state.
 There is no 3× comparison here. No guest addresses changed.
 
+### Fanless M2 optimisation follow-up
+
+`PS2X_METAL_SUMMARY=1` records the GS render settings and samples thermal state, process CPU time,
+Metal allocation bytes, and drawable dimensions about every five seconds on the host present path.
+The windowed report shows observed thermal transitions and peaks. The saved 2× captures predate this
+switch. They support 2× as a starting point but leave sustained power and 3× unverified.
+[Summary and capture instructions](APPLE_SILICON_BASELINE.md#opt-in-metal-summary)
+
+Source inspection found that failed Metal upload-ring and readback allocations could reach CPU copies.
+An upload allocation failure now stops submission and takes the normal shutdown path with a nonzero
+exit status. A failed readback leaves its output untouched and returns failure. Both paths await
+hardware validation. No guest addresses changed.
+
+The GS history copy takes the readable attachment's full extent. The adjacent plain display copy
+uses the visible rectangle. The history reader uses a full-resolution shader that can sample adjacent
+texels and applies the recorded GS wrap and clamp. A matching scale in `blurHistoryPick` does not
+require identical physical extents. Keep the original copy extents and history selection until
+edge coverage is verified. The existing target and RHI stats now include effect copy payloads and
+upload-ring sizes to measure before reducing either. The game limiter and SDL host pacing still
+use their existing deadlines and precise delays pending CPU and deadline measurements.
+
 ### Metal target initialization
 
 `PS2X_METAL_RESOLVE_INIT=1` skips the allocation clear on a fresh GS resolve texture when Metal can encode

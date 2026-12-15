@@ -1175,13 +1175,13 @@ int main(int argc, char *argv[])
         vcs::startWatchdog(runtime);
         vcs::startStallReport(runtime, dataDirectory() / "logs"); // a stuck game writes what it waits for
         vcs::startProfiler(runtime);
-        runtime.run();
+        const int result = runtime.run();
 #if defined(PS2X_PGO_GEN)
         __llvm_profile_write_file(); // instrumented build: _Exit skips the atexit handler that writes the profile
 #endif
         std::cout.flush();
         std::cerr.flush();
-        std::_Exit(0);
+        std::_Exit(result);
     }
     catch (const std::exception &e)
     {
