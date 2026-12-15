@@ -49,6 +49,7 @@ namespace rhi
     public:
         virtual ~Texture() = default;
         const TextureDesc &desc() const { return m_desc; }
+        virtual uint32_t actualSamples() const { return m_desc.samples; }
 
     protected:
         TextureDesc m_desc;

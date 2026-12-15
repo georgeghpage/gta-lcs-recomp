@@ -83,6 +83,8 @@ BLOCKS = re.compile(r"\[upload\] block lists: (\d+) reused of (\d+) deferred")
 RECTS = re.compile(r"\[upload\] pending rectangles: (\d+) reused, (\d+) checked, (\d+) mismatches")
 COMPARE = re.compile(r"\[upload\] pending compare \((?:verify|active)\): (\d+) probes, (\d+) matches, (\d+) bytes matched")
 VERIFY = re.compile(r"\[upload\] pending compare \(verify\): .*?, (\d+) disagreements")
+TARGET_POOLS = re.compile(r"\[gs-target\] pools color_bytes=(\d+) depth_bytes=(\d+) resolve_bytes=(\d+) spare_bytes=(\d+) "
+                          r"spares=(\d+) color_allocations=(\d+) spare_reuses=(\d+) spare_evictions=(\d+)")
 
 TRACE_PREFIX = "[metal-trace] "
 HOST_TIMES = ("semaphore_ns", "command_ns", "drawable_ns", "readback_ns", "commit_ns", "library_ns", "pipeline_ns")
@@ -224,6 +226,16 @@ def log_summary(lines):
             wall, cpu = map(float, m.groups())
             if wall > out.get("largest_host_spike_ms", 0):
                 out.update(largest_host_spike_ms=wall, cpu_at_largest_spike_ms=cpu)
+        m = TARGET_POOLS.search(line)
+        if m:
+            pools = out.setdefault("target_pools", {})
+            peak = pools.setdefault("peak_snapshot", {})
+            totals = pools.setdefault("interval_totals", {})
+            for name, value in zip(("color_bytes", "depth_bytes", "resolve_bytes", "spare_bytes", "spares"), m.groups()[:5]):
+                peak[name] = max(peak.get(name, 0), int(value))
+            for name, value in zip(("color_allocations", "spare_reuses", "spare_evictions"), m.groups()[5:]):
+                totals[name] = totals.get(name, 0) + int(value)
+            pools["snapshots"] = pools.get("snapshots", 0) + 1
         for pattern, names in ((UPLOAD, ("whole_transfers", "partial_transfers", "skipped_transfers")),
                                (BLOCKS, ("block_lists_reused", "block_lists_requested")),
                                (RECTS, ("pending_rects_reused", "pending_rects_checked", "pending_rect_mismatches")),

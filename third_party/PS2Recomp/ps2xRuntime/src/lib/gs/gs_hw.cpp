@@ -1262,6 +1262,9 @@ namespace
         RhiExecutor(rhi::Device &device, uint32_t scale, uint32_t msaa, uint32_t anisotropy)
             : m_dev(device), m_scale(scale), m_msaa(msaa), m_anisotropy(anisotropy > 1u ? anisotropy : 0u)
         {
+            // [gta-recomp] Metal target extents, readers and nominal attachment payloads.
+            if (const char *e = std::getenv("PS2X_HW_TARGET_TRACE"); e && *e == '1' && device.backend() == rhi::Backend::Metal)
+                m_targetTrace = std::make_unique<TargetTrace>();
             const render::GsShaders &sh = render::gsShaders(m_dev.backend()); // [gta-recomp] the device's backend (DXBC / SPIR-V)
             m_drawCb = m_dev.createBuffer({sizeof(DrawConstants), rhi::BufferUsage::Constant, true, "gs draw constants"});
             m_quadCb = m_dev.createBuffer({sizeof(QuadConstants), rhi::BufferUsage::Constant, true, "gs quad constants"});
@@ -1481,7 +1484,7 @@ namespace
                         {
                             endPass();
                             static int step = 0;
-                            dumpTexture(readable(it->second), "step" + std::to_string(step++) + "_fbp" + std::to_string(ds.fbp));
+                            dumpTexture(readable(it->second, it->second.h), "step" + std::to_string(step++) + "_fbp" + std::to_string(ds.fbp));
                         }
                     }
                     break;
@@ -1596,7 +1599,8 @@ namespace
             {
                 // the PS2 frame buffer's alpha is not shown: written as 1
                 Rt &rt = it->second;
-                rhi::Texture &shown = readable(rt);
+                // Include the possible bilinear neighbor at the display crop edge.
+                rhi::Texture &shown = readable(rt, f.displayY + f.displayH + 1u);
                 const float tw = static_cast<float>(shown.desc().width), th = static_cast<float>(shown.desc().height);
                 const Scale rs = rt.scale;
                 const float x0 = f.displayX * rs.x, y0 = f.displayY * rs.y;
@@ -1633,6 +1637,8 @@ namespace
                 fill(m_display.get(), nullptr, 0, 0, w, h, {0.0f, 0.0f, 0.0f, 1.0f}, 0.0f);
             }
             endPass();
+            if (m_targetTrace)
+                reportTargets();
         }
 
         // F12 / PS2X_HW_DUMP: render targets and the display as PPM files.
@@ -1641,7 +1647,7 @@ namespace
             endPass();
             std::vector<uint8_t> px;
             for (auto &[fbp, rt] : m_rts)
-                dumpTexture(readable(rt), "rt_" + std::to_string(fbp));
+                dumpTexture(readable(rt, rt.h), "rt_" + std::to_string(fbp));
             if (m_display)
                 dumpTexture(*m_display, "display");
         }
@@ -1671,6 +1677,7 @@ namespace
             uint32_t samples = 1;                    // [gta-recomp] MSAA (GSHwOptions::msaa)
             std::unique_ptr<rhi::Texture> resolved;  // multisampled: what reads see (readable)
             bool dirty = false;                      // multisampled: drawn since the last resolve
+            uint32_t fbp = 0, tracedWriteEnd = 0;    // [gta-recomp] target diagnostics (guest rows, exclusive)
         };
         struct Depth
         {
@@ -1678,6 +1685,121 @@ namespace
             uint32_t w = 0, h = 0; // PS2 pixels
             Scale scale;
         };
+
+        // [gta-recomp] Only the RHI executor updates these counters. FBP/ZBP are 9-bit GS registers.
+        enum class GrowthSource { DrawScissor, ClearScissor, Upload, Post, Copy, Depth };
+
+        struct TargetTrace
+        {
+            struct Color
+            {
+                std::array<unsigned, 6> grows{};
+                unsigned remembered = 0, drops = 0, dirtyResolves = 0, resolvesCreated = 0;
+                unsigned aliases = 0, feedback = 0, unknownReads = 0;
+                uint32_t firstW = 0, firstH = 0, lastW = 0, lastH = 0;
+                uint32_t lastRequestW = 0, lastRequestH = 0;
+                GrowthSource firstSource = GrowthSource::DrawScissor, lastSource = GrowthSource::DrawScissor;
+                uint32_t maxWriteEnd = 0, maxReadEnd = 0, maxReadAfterWriteEnd = 0;
+                bool grew = false, touched = false;
+            };
+            std::array<Color, 512> color{};
+            std::map<uint32_t, unsigned> depthGrowth;
+            unsigned colorAllocations = 0, spareReuses = 0, spareEvictions = 0;
+            std::chrono::steady_clock::time_point last = ps2x::hostNow();
+        };
+
+        static uint64_t targetBytes(const rhi::Texture *texture)
+        {
+            if (!texture)
+                return 0;
+            const auto &d = texture->desc();
+            // GS RGBA8 and D32F, one level. Excludes private tiling, compression and in-flight retired resources.
+            return uint64_t(d.width) * d.height * texture->actualSamples() * 4u;
+        }
+
+        void reportTargets()
+        {
+            auto &trace = *m_targetTrace;
+            const auto now = ps2x::hostNow();
+            if (now - trace.last < std::chrono::seconds(5))
+                return;
+            const auto number = [](uint64_t n) { return static_cast<unsigned long long>(n); };
+            constexpr const char *source[] = {"draw_scissor", "clear_scissor", "upload", "post", "copy_scissor", "depth"};
+            uint64_t colorBytes = 0, depthBytes = 0, resolveBytes = 0, spareBytes = 0;
+            for (uint32_t fbp = 0; fbp < trace.color.size(); ++fbp)
+            {
+                const auto it = m_rts.find(fbp);
+                const Rt *rt = it != m_rts.end() ? &it->second : nullptr;
+                const auto bytes = targetBytes(rt ? rt->color.get() : nullptr);
+                const auto resolved = targetBytes(rt ? rt->resolved.get() : nullptr);
+                colorBytes += bytes;
+                resolveBytes += resolved;
+                const auto &stats = trace.color[fbp];
+                if (!stats.touched && !rt)
+                    continue;
+                const rhi::Texture *t = rt ? rt->color.get() : nullptr;
+                std::fprintf(stderr,
+                             "[gs-target] fbp=%u guest=%ux%u texels=%ux%u samples=%u color_bytes=%llu resolve_bytes=%llu "
+                             "grows_draw=%u grows_clear=%u grows_upload=%u grows_post=%u grows_copy=%u grows_depth=%u remembered=%u "
+                             "first=%ux%u/%s last=%ux%u/%s request=%ux%u drops=%u dirty_resolves=%u resolve_allocations=%u "
+                             "aliases=%u self_aliases=%u unknown_reads=%u write_end_upper=%u read_end_upper=%u read_after_write_end_upper=%u\n",
+                             fbp, rt ? rt->w : 0u, rt ? rt->h : 0u, t ? t->desc().width : 0u, t ? t->desc().height : 0u,
+                             t ? t->actualSamples() : 0u, number(bytes), number(resolved), stats.grows[0], stats.grows[1],
+                             stats.grows[2], stats.grows[3], stats.grows[4], stats.grows[5], stats.remembered, stats.firstW, stats.firstH,
+                             stats.grew ? source[static_cast<size_t>(stats.firstSource)] : "-", stats.lastW, stats.lastH,
+                             stats.grew ? source[static_cast<size_t>(stats.lastSource)] : "-", stats.lastRequestW, stats.lastRequestH,
+                             stats.drops, stats.dirtyResolves, stats.resolvesCreated, stats.aliases, stats.feedback, stats.unknownReads,
+                             stats.maxWriteEnd, stats.maxReadEnd, stats.maxReadAfterWriteEnd);
+            }
+            for (const auto &[key, depth] : m_depth)
+            {
+                const auto *t = depth.tex.get();
+                const auto bytes = targetBytes(t);
+                depthBytes += bytes;
+                const auto growth = trace.depthGrowth.find(key);
+                std::fprintf(stderr, "[gs-target] depth_key=%08x guest=%ux%u texels=%ux%u samples=%u depth_bytes=%llu grows=%u\n",
+                             key, depth.w, depth.h, t ? t->desc().width : 0u, t ? t->desc().height : 0u,
+                             t ? t->actualSamples() : 0u, number(bytes), growth != trace.depthGrowth.end() ? growth->second : 0u);
+            }
+            for (const auto &spare : m_spareTargets)
+                spareBytes += targetBytes(spare.get());
+            std::fprintf(stderr, "[gs-target] pools color_bytes=%llu depth_bytes=%llu resolve_bytes=%llu spare_bytes=%llu "
+                                 "spares=%zu color_allocations=%u spare_reuses=%u spare_evictions=%u\n",
+                         number(colorBytes), number(depthBytes), number(resolveBytes), number(spareBytes), m_spareTargets.size(),
+                         trace.colorAllocations, trace.spareReuses, trace.spareEvictions);
+            trace.color.fill({});
+            trace.depthGrowth.clear();
+            trace.colorAllocations = trace.spareReuses = trace.spareEvictions = 0;
+            trace.last = now;
+        }
+
+        void traceWrite(Rt &rt, uint32_t end)
+        {
+            if (!m_targetTrace)
+                return;
+            auto &stats = m_targetTrace->color[rt.fbp];
+            stats.touched = true;
+            const uint32_t bound = std::min(rt.h, end);
+            stats.maxWriteEnd = std::max(stats.maxWriteEnd, bound);
+            rt.tracedWriteEnd = std::max(rt.tracedWriteEnd, bound);
+        }
+
+        void traceRead(const Rt &rt, uint32_t end)
+        {
+            if (!m_targetTrace)
+                return;
+            auto &stats = m_targetTrace->color[rt.fbp];
+            stats.touched = true;
+            if (!end)
+            {
+                ++stats.unknownReads;
+                return;
+            }
+            const uint32_t bound = std::min(rt.h, end);
+            stats.maxReadEnd = std::max(stats.maxReadEnd, bound);
+            if (rt.tracedWriteEnd)
+                stats.maxReadAfterWriteEnd = std::max(stats.maxReadAfterWriteEnd, bound);
+        }
 
         // the picture's targets (640 wide: the drawn frame, the shown copy, the Z buffer) take the native frame's scale;
         // [gta-recomp] so do the targets the game names windowScale (gsHwSetTargetRole: the reflection map), unless the GS
@@ -1708,14 +1830,17 @@ namespace
         // since the last read
         uint32_t samplesFor(uint32_t fbw) const { return fbw == 10u ? m_msaa : 1u; }
 
-        rhi::Texture &readable(Rt &rt)
+        rhi::Texture &readable(Rt &rt, uint32_t readEnd = 0)
         {
+            traceRead(rt, readEnd);
             if (rt.samples <= 1u)
                 return *rt.color;
             const rhi::TextureDesc &cd = rt.color->desc();
             if (!rt.resolved || rt.resolved->desc().width != cd.width || rt.resolved->desc().height != cd.height)
             {
                 endPass();
+                if (m_targetTrace)
+                    ++m_targetTrace->color[rt.fbp].resolvesCreated;
                 // [gta-recomp] The first reader needs the entire single-level image. Let a backend
                 // allocate and encode that full resolve as one operation before publishing it.
                 const rhi::TextureDesc desc{cd.width, cd.height, rhi::Format::RGBA8, rhi::UsageSampled | rhi::UsageRenderTarget,
@@ -1724,6 +1849,8 @@ namespace
                 {
                     rt.resolved = std::move(resolved);
                     rt.dirty = false;
+                    if (m_targetTrace)
+                        ++m_targetTrace->color[rt.fbp].dirtyResolves;
                     return *rt.resolved;
                 }
                 auto resolved = m_dev.createTexture(desc);
@@ -1736,6 +1863,8 @@ namespace
             {
                 endPass();
                 m_dev.resolveTexture(*rt.resolved, *rt.color);
+                if (m_targetTrace)
+                    ++m_targetTrace->color[rt.fbp].dirtyResolves;
                 rt.dirty = false;
             }
             return *rt.resolved;
@@ -1845,11 +1974,17 @@ namespace
                     {
                         t = std::move(*it);
                         m_spareTargets.erase(it);
+                        if (m_targetTrace)
+                            ++m_targetTrace->spareReuses;
                         break;
                     }
                 }
             if (!t)
+            {
                 t = m_dev.createTexture(d);
+                if (m_targetTrace && !depth && t)
+                    ++m_targetTrace->colorAllocations;
+            }
             endPass();
             rhi::PassDesc p;
             p.name = "gs target clear";
@@ -1873,7 +2008,7 @@ namespace
 
         // grows the target to at least w x h (PS2 pixels) at scale s, keeping its contents (rescaled when s changed:
         // the native frame follows the window)
-        void growRt(Rt &rt, uint32_t w, uint32_t h, Scale s, uint32_t samples)
+        void growRt(Rt &rt, uint32_t w, uint32_t h, Scale s, uint32_t samples, GrowthSource source)
         {
             if (rt.color && rt.w >= w && rt.h >= h && rt.scale == s && rt.samples == samples)
                 return;
@@ -1882,14 +2017,36 @@ namespace
             grown.h = std::max(rt.h, h);
             grown.scale = s;
             grown.samples = samples;
+            grown.fbp = rt.fbp;
+            grown.tracedWriteEnd = rt.tracedWriteEnd;
+            if (m_targetTrace)
+            {
+                auto &stats = m_targetTrace->color[rt.fbp];
+                ++stats.grows[static_cast<size_t>(source)];
+                if (!stats.grew)
+                {
+                    stats.firstW = rt.w;
+                    stats.firstH = rt.h;
+                    stats.firstSource = source;
+                }
+                stats.lastW = grown.w;
+                stats.lastH = grown.h;
+                stats.lastSource = source;
+                stats.lastRequestW = w;
+                stats.lastRequestH = h;
+                stats.touched = stats.grew = true;
+            }
             grown.color = makeTarget(grown.w, grown.h, false, s, samples);
             grown.dirty = true;
             if (rt.color && rt.scale == s && rt.samples == 1u && samples == 1u)
+            {
+                traceRead(rt, rt.h);
                 m_dev.copyTexture(*grown.color, 0, 0, *rt.color, 0, 0, rt.color->desc().width, rt.color->desc().height);
+            }
             else if (rt.color)
             {
                 const uint32_t ow = rt.color->desc().width, oh = rt.color->desc().height;
-                rhi::Texture &old = readable(rt);
+                rhi::Texture &old = readable(rt, rt.h);
                 const bool same = rt.scale == s;
                 blit(old, {0.0f, 0.0f, 1.0f, 1.0f}, *grown.color, 0, 0, same ? ow : px(static_cast<float>(rt.w), s.x),
                      same ? oh : px(static_cast<float>(rt.h), s.y), !same, false);
@@ -1898,19 +2055,22 @@ namespace
             rt = std::move(grown);
         }
 
-        Rt &rtFor(uint32_t fbp, uint32_t fbw, uint32_t minH)
+        Rt &rtFor(uint32_t fbp, uint32_t fbw, uint32_t minH, GrowthSource source)
         {
             Rt &rt = m_rts[fbp];
+            rt.fbp = fbp;
             uint32_t w = std::max<uint32_t>(fbw, 1u) * 64u, h = std::max<uint32_t>(minH, 512u);
             const Scale s = scaleFor(fbp, fbw);
             // [gta-recomp] re-made after a drop: at the size it had (the frame grows it there anyway, a copy at each step)
             if (!rt.color && reuseTargets())
                 if (auto it = m_droppedSize.find(fbp); it != m_droppedSize.end() && it->second.scale == s)
                 {
+                    if (m_targetTrace && (it->second.w > w || it->second.h > h))
+                        ++m_targetTrace->color[fbp].remembered;
                     w = std::max(w, it->second.w);
                     h = std::max(h, it->second.h);
                 }
-            growRt(rt, w, h, s, samplesFor(fbw));
+            growRt(rt, w, h, s, samplesFor(fbw), source);
             return rt;
         }
 
@@ -1921,7 +2081,11 @@ namespace
                 return;
             m_spareTargets.push_back(std::move(t));
             if (m_spareTargets.size() > 8u)
+            {
                 m_spareTargets.erase(m_spareTargets.begin());
+                if (m_targetTrace)
+                    ++m_targetTrace->spareEvictions;
+            }
         }
 
         // [gta-recomp] a dropped target: its texture kept for reuse, its size remembered for its re-creation
@@ -1930,6 +2094,12 @@ namespace
             auto it = m_rts.find(fbp);
             if (it == m_rts.end())
                 return;
+            if (m_targetTrace)
+            {
+                auto &stats = m_targetTrace->color[fbp];
+                stats.touched = true;
+                ++stats.drops;
+            }
             if (it->second.color)
                 m_droppedSize[fbp] = {it->second.w, it->second.h, it->second.scale};
             spareTarget(std::move(it->second.color));
@@ -1941,33 +2111,40 @@ namespace
         Depth &depthFor(uint32_t zbp, uint32_t w, uint32_t h, Scale s, uint32_t samples)
         {
             const bool frame = m_frameScale.x > 0.0f && s == m_frameScale;
-            Depth &d = m_depth[zbp | (frame ? 0x80000000u : 0u) | (samples > 1u ? 0x40000000u : 0u)];
+            const uint32_t key = zbp | (frame ? 0x80000000u : 0u) | (samples > 1u ? 0x40000000u : 0u);
+            Depth &d = m_depth[key];
             if (d.tex && d.w >= w && d.h >= h && d.scale == s)
                 return d;
             d.w = std::max(d.w, w);
             d.h = std::max(d.h, h);
             d.scale = s;
             d.tex = makeTarget(d.w, d.h, true, s, samples);
+            if (m_targetTrace)
+                ++m_targetTrace->depthGrowth[key];
             return d;
         }
 
         void rtUpload(const RtUpload &u)
         {
-            Rt &rt = rtFor(u.fbp, u.fbw, u.y + u.h);
+            Rt &rt = rtFor(u.fbp, u.fbw, u.y + u.h, GrowthSource::Upload);
             rt.dirty = true;
             // uploaded at 1x, then drawn into the target at its scale
             auto tmp = m_dev.createTexture({u.w, u.h, rhi::Format::RGBA8, rhi::UsageSampled, "gs rt upload"}, u.pixels.data(), u.w * 4u);
             const Scale s = rt.scale;
             const uint32_t x0 = px(static_cast<float>(u.x), s.x), y0 = px(static_cast<float>(u.y), s.y);
             if (tmp)
+            {
+                traceWrite(rt, u.y + u.h);
                 blit(*tmp, {0.0f, 0.0f, 1.0f, 1.0f}, *rt.color, x0, y0, px(static_cast<float>(u.x + u.w), s.x) - x0,
                      px(static_cast<float>(u.y + u.h), s.y) - y0, false, false);
+            }
         }
 
         void clear(const ClearCmd &cl)
         {
-            Rt &rt = rtFor(cl.s.fbp, cl.s.fbw, cl.s.scy1 + 1u);
+            Rt &rt = rtFor(cl.s.fbp, cl.s.fbw, cl.s.scy1 + 1u, GrowthSource::ClearScissor);
             rt.dirty = true;
+            traceWrite(rt, cl.s.scy1 + 1u);
             const std::array<float, 4> rgba = {(cl.rgba & 0xFF) / 255.0f, ((cl.rgba >> 8) & 0xFF) / 255.0f, ((cl.rgba >> 16) & 0xFF) / 255.0f,
                                                ((cl.rgba >> 24) & 0xFF) / 255.0f};
             const Scale s = rt.scale;
@@ -2416,8 +2593,9 @@ namespace
         // what the recorded chain leaves in the effect buffers (VRAM) for later readers: the native buffer, squeezed
         void postWriteBack(rhi::Texture *native, uint32_t fbp, uint32_t fbw, uint32_t w, uint32_t h)
         {
-            Rt &rt = rtFor(fbp, fbw, h);
+            Rt &rt = rtFor(fbp, fbw, h, GrowthSource::Post);
             rt.dirty = true;
+            traceWrite(rt, h);
             blit(*native, {0.0f, 0.0f, 1.0f, 1.0f}, *rt.color, 0, 0, px(static_cast<float>(w), rt.scale.x), px(static_cast<float>(h), rt.scale.y),
                  false, false);
         }
@@ -2493,7 +2671,7 @@ namespace
             }
             if (!slot || (slot->ns && m_blurHistory.size() < 24u)) // grows with the frame rate (144 fps: 6-7 in use)
                 slot = &m_blurHistory.emplace_back();
-            rhi::Texture &from = readable(src);
+            rhi::Texture &from = readable(src, src.h);
             const rhi::TextureDesc &d = from.desc();
             if (!slot->tex || slot->tex->desc().width != d.width || slot->tex->desc().height != d.height)
             {
@@ -2582,18 +2760,21 @@ namespace
                 return 0;
             const bool decal = s.tfx == 1u && s.tcc;
             const bool plain = !s.abe && !s.ate && !s.fge && decal && (!s.zte || (s.ztst == 1u && s.zmsk));
-            Rt &dst = rtFor(s.fbp, s.fbw, s.scy1 + 1u);
+            Rt &dst = rtFor(s.fbp, s.fbw, s.scy1 + 1u, GrowthSource::Copy);
             hudOnDraw(s);
             if (plain)
                 blurHistoryKeep(f, src->second, s.rtFbp, s.fbp); // [gta-recomp] the finished picture, for the motion blur
             if (plain && dst.scale == src->second.scale && dst.samples == 1u) // a multisampled copy is drawn (below)
             {
-                rhi::Texture &from = readable(src->second);
+                if (m_targetTrace)
+                    ++m_targetTrace->color[s.rtFbp].aliases;
+                rhi::Texture &from = readable(src->second, 448u);
                 endPass();
                 const uint32_t w = std::min(px(640.0f, dst.scale.x), std::min(dst.color->desc().width, from.desc().width));
                 const uint32_t h = std::min(px(448.0f, dst.scale.y), std::min(dst.color->desc().height, from.desc().height));
                 m_dev.copyTexture(*dst.color, 0, 0, from, 0, 0, w, h);
                 dst.dirty = true;
+                traceWrite(dst, 448u);
                 if (log)
                     std::fprintf(stderr, "[draw] native frame copy %u -> %u\n", s.rtFbp, s.fbp);
                 return 1;
@@ -3017,6 +3198,7 @@ namespace
             // [gta-recomp] ZTST ALWAYS without Z writes needs no depth buffer (the effect buffers carry the frame's ZBP)
             const bool depthOn = s.zte != 0u && !(s.ztst == 1u && s.zmsk);
             rhi::Texture *colorTarget = nullptr, *depthTarget = nullptr;
+            Rt *gsTarget = nullptr;
             float targetW = 0.0f, targetH = 0.0f; // PS2 pixels
             Scale targetScale;
             const LayerTarget *target = layer && layer->color ? layer : nullptr; // a target other than the draw's own
@@ -3029,13 +3211,14 @@ namespace
             }
             else
             {
-                Rt &rt = rtFor(s.fbp, s.fbw, s.scy1 + 1u);
+                Rt &rt = rtFor(s.fbp, s.fbw, s.scy1 + 1u, GrowthSource::DrawScissor);
+                gsTarget = &rt;
                 Depth *depth = nullptr;
                 if (depthOn)
                 {
                     // D3D binds a depth buffer only with a colour target of the same size: grow whichever is smaller
                     depth = &depthFor(s.zbp, rt.w, rt.h, rt.scale, rt.samples);
-                    growRt(rt, depth->w, depth->h, rt.scale, rt.samples);
+                    growRt(rt, depth->w, depth->h, rt.scale, rt.samples, GrowthSource::Depth);
                 }
                 rt.dirty = true;
                 colorTarget = rt.color.get();
@@ -3063,6 +3246,12 @@ namespace
                             tex = layer->rtTexture; // [gta-recomp] an older copy of that target (blurHistoryPick)
                         else
                         {
+                            if (m_targetTrace)
+                            {
+                                auto &stats = m_targetTrace->color[s.rtFbp];
+                                ++stats.aliases;
+                                stats.feedback += s.rtFbp == s.fbp;
+                            }
                             tex = &readable(it->second); // multisampled: a resolved copy, not the bound target
                             if (s.rtFbp == s.fbp && it->second.samples <= 1u)
                                 tex = feedbackCopy(*tex);
@@ -3124,6 +3313,8 @@ namespace
                 auto edgeX = [&](float e) { return sq == 1.0f ? e : pv + (e + o - pv) * sq - o; };
                 const int x0 = edge(edgeX(s.scx0 * scw - o), sx, ox, tw), x1 = std::max(x0, edge(edgeX((s.scx1 + 1.0f) * scw - o), sx, ox, tw));
                 const int y0 = edge(s.scy0 - o, sy, oy, th), y1 = std::max(y0, edge(s.scy1 + 1.0f - o, sy, oy, th));
+                if (gsTarget && x1 > x0 && y1 > y0)
+                    traceWrite(*gsTarget, s.scy1 + 1u);
                 m_dev.setScissor(x0, y0, x1 - x0, y1 - y0);
             }
 
@@ -3299,6 +3490,7 @@ namespace
         std::unique_ptr<rhi::Pipeline> m_blit, m_fillColor, m_fillDepth;
         std::unordered_map<uint32_t, std::unique_ptr<rhi::Pipeline>> m_drawPipelines;
         std::unordered_map<uint32_t, Rt> m_rts;
+        std::unique_ptr<TargetTrace> m_targetTrace; // [gta-recomp] PS2X_HW_TARGET_TRACE
         std::vector<std::unique_ptr<rhi::Texture>> m_spareTargets; // [gta-recomp] spareTarget / makeTarget
         struct DroppedSize
         {

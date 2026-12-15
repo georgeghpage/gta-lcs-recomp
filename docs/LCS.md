@@ -64,6 +64,10 @@ to 240 samples. This counts operations only, without timing an updated game buil
 its full first write immediately. The GS still resolves every dirty source at its first read. The default uses the
 allocation clear, and `PS2X_METAL_EAGER_CLEAR=1` takes precedence over the experiment.
 
+`PS2X_HW_TARGET_TRACE=1` logs where Metal GS extents grew, how later operations read them, and the nominal
+payload of the active and spare attachments. It is off by default.
+[Target trace fields](APPLE_SILICON_BASELINE.md#target-extent-trace)
+
 In the M2 recording, FBP 0 reached 2560×4731 with four samples. Tracing
 `RhiExecutor::makeTarget` to `MetalDevice::createTexture` found two full clears for each
 new GS target. Metal created a dedicated clear encoder, then `makeTarget` issued a

@@ -117,6 +117,17 @@ class MetalReportTest(unittest.TestCase):
         ])
         self.assertEqual(result, dict(pending_rects_reused=8, pending_rects_checked=13, pending_rect_mismatches=1))
 
+    def test_target_pool_snapshots_and_churn(self):
+        result = log_summary([
+            "[gs-target] pools color_bytes=32 depth_bytes=64 resolve_bytes=8 spare_bytes=0 spares=0 "
+            "color_allocations=2 spare_reuses=0 spare_evictions=0",
+            "[gs-target] pools color_bytes=16 depth_bytes=128 resolve_bytes=0 spare_bytes=32 spares=2 "
+            "color_allocations=1 spare_reuses=4 spare_evictions=3",
+        ])["target_pools"]
+        self.assertEqual(result["snapshots"], 2)
+        self.assertEqual(result["peak_snapshot"], dict(color_bytes=32, depth_bytes=128, resolve_bytes=8, spare_bytes=32, spares=2))
+        self.assertEqual(result["interval_totals"], dict(color_allocations=3, spare_reuses=4, spare_evictions=3))
+
     def test_pending_compare_intervals(self):
         result = log_summary([
             "[upload] pending compare (verify): 10 probes, 8 matches, 2048 bytes matched, 1 disagreements",

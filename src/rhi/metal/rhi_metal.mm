@@ -162,6 +162,7 @@ namespace rhi
         public:
             MtlTexture(MetalDevice *owner, const TextureDesc &desc) : owner(owner) { m_desc = desc; }
             ~MtlTexture() override;
+            uint32_t actualSamples() const override { return [texture sampleCount]; }
             MetalDevice *owner;
             id<MTLTexture> texture = nil;
         };

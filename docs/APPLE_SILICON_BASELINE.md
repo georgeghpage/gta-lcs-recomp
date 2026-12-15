@@ -89,6 +89,25 @@ monotonic epoch as the game CSV. Its integrity counts describe the whole trace, 
 a frame record. Host intervals and game samples have different boundaries. `gl_ms` measures CPU wall time
 around `UploadFrame`. EE, worker, queue and GS timings overlap.
 
+### Target extent trace
+
+`PS2X_HW_TARGET_TRACE=1` reports Metal target extent changes in five-second intervals. For each framebuffer
+base it records the first old extent, last new extent and effective request, growth counts by source, and cases
+where the remembered dropped size increased a request. A draw's scissor, clear's scissor, upload, post-effect
+write-back, native copy or pre-existing depth size can supply the request. Depth keys encode the Z base and
+the existing frame-scale and multisample groups.
+
+Row ends are exclusive guest coordinates. Writes are upper bounds from scissor and transfer extents. Explicit
+copy, display and preservation readers have conservative bounds. Shader sampling with unknown coverage is
+counted separately. A known read after a write records a possible read extent, independent of the full
+physical surface touched by a resolve. These counters cannot establish pixel liveness.
+
+The pool lines estimate the nominal live GS color, depth, resolve and spare payloads from physical dimensions
+and actual Metal sample counts. They count allocations, spare reuse and count-limit evictions. They omit
+auxiliary effects, compression, allocation overhead and resources retained by in-flight command buffers. The
+saved recordings contain no spare snapshots. The eight-entry policy stays in use pending evidence of unused
+oversized spares and measured allocation churn.
+
 Across printed base intervals, 6,076,783 of 13,010,801 whole transfers were skipped (46.71%), and 1,540,361 of 1,541,530 cache lookups hit (99.92%). Repeated binds and memo hits bypass those lookups. The audio logs recorded 562,598 dropped frames in base, 56,167 in gsprof, 46,413 in high and 69,845 in native, including startup. These totals cover different durations and exclude any unreported tail.
 
 ## Regression design for a separate test host
