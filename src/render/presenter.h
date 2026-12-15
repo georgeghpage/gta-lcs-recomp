@@ -32,6 +32,8 @@ namespace present
     void setGpu(int id);
 
     // On the platform layer's window (platform::init first).
+    void setOutputHeight(int height); // Metal cap in pixels at 16:9; 0 uses the full window
+    void limitOutputSize(int &width, int &height); // preserve the window's proportions
     bool init(int width, int height);
     void shutdown();
     rhi::Device *device();

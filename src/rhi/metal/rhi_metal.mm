@@ -1128,19 +1128,26 @@ namespace rhi
             // ---- swapchain ----------------------------------------------------------------------------------------
             void backbufferSize(uint32_t &width, uint32_t &height) const override
             {
-                width = m_width;
-                height = m_height;
+                id<MTLTexture> texture = m_drawable.texture;
+                width = texture ? static_cast<uint32_t>(texture.width) : m_width;
+                height = texture ? static_cast<uint32_t>(texture.height) : m_height;
             }
 
             void resize(uint32_t width, uint32_t height) override
             {
-                if (!width || !height || (width == m_width && height == m_height))
+                if (!width || !height)
                     return;
+                const bool changed = width != m_width || height != m_height;
                 m_width = width;
                 m_height = height;
                 if (m_layer)
-                    m_layer.drawableSize = CGSizeMake(width, height);
-                else
+                {
+                    // SDL can reset the layer to the new window size even if the requested cap is unchanged.
+                    const CGSize size = CGSizeMake(width, height);
+                    if (!CGSizeEqualToSize(size, m_layer.drawableSize))
+                        m_layer.drawableSize = size;
+                }
+                else if (changed)
                     makeOffscreenBack();
             }
 

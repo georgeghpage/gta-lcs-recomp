@@ -451,6 +451,22 @@ namespace
         s.read = [] { return platform::fullscreen() ? 1 : 0; };
         settings::add(s);
 
+#if defined(__APPLE__)
+        s = {};
+        s.key = "display.output_resolution";
+        s.page = "Display";
+        s.section = "Screen";
+        s.label = "Output resolution";
+        s.help = "Caps the Metal output in pixels and keeps the window's aspect ratio. Desktop uses the full window. "
+                 "Applies next time the game starts.";
+        s.type = Type::Choice;
+        s.choices = {{"Desktop", 0}, {"1920 × 1080", 1080}, {"1600 × 900", 900}, {"1280 × 720", 720}, {"960 × 540", 540}};
+        s.apply = Apply::Restart;
+        s.hidden = true; // the launcher shows this row through the exported schema
+        s.onChange = present::setOutputHeight;
+        settings::add(s);
+#endif
+
         s = {};
         s.key = "display.aspect";
         s.page = "Display";
@@ -924,7 +940,8 @@ namespace
                    ",\"max\":" + std::to_string(s.max) + ",\"format\":" + jsonText(s.format) +
                    ",\"restart\":" + (s.apply == settings::Apply::Restart ? "true" : "false") +
                    ",\"optional\":" + (s.optional ? "true" : "false") + ",\"group\":" + jsonText(s.group) +
-                   ",\"partner\":" + jsonText(s.partner) + ",\"hidden\":" + (s.hidden ? "true" : "false") +
+                   ",\"partner\":" + jsonText(s.partner) + ",\"hidden\":" +
+                   (s.hidden && s.key != "display.output_resolution" ? "true" : "false") +
                    ",\"confirm\":" + (s.confirm ? "true" : "false");
             if (!s.button.empty())
                 out += ",\"button\":" + jsonTexts(s.button);

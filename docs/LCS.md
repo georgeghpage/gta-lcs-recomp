@@ -75,6 +75,20 @@ There is no 3× comparison here. No guest addresses changed.
 
 ### Fanless M2 optimisation follow-up
 
+The `8c2416f` ARM64 ThinLTO build was tested on the M2 at 2× with a reported 1920×1080 display.
+From 20.0144 to 119.4185 s, `perf_20261215_221215.csv` gives 5,965 game samples at 60.00 FPS,
+p99 16.783 ms, worst 21.559 ms and zero underruns. The 600-sample history through 123.0685 s
+starts with the last 381 rows of that recording. Its p99 is 17.618 ms. The player still reported
+high temperatures. The launcher log contains no Metal summary or GPU trace, so the drawable
+dimensions, thermal state and power are unavailable in this capture.
+
+On macOS, the launcher's **Game → Display → Output resolution** caps the Metal drawable in
+both window modes. The choices are Desktop, 1920×1080, 1600×900, 1280×720 and 960×540.
+Desktop is the default. Lower caps preserve the window's aspect ratio and apply on the next launch.
+Fixed internal scales such as 2× still set the GS targets. **Match window** uses the capped
+output size. A 1280×720 cap on a 1920×1080 drawable reduces its pixel count by about 56%.
+The effect on sustained temperatures is unverified.
+
 `PS2X_METAL_SUMMARY=1` records the GS render settings and samples thermal state, process CPU time,
 Metal allocation bytes, and drawable dimensions about every five seconds on the host present path.
 The windowed report shows observed thermal transitions and peaks. The saved 2× captures predate this

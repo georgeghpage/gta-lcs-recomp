@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <utility>
 
 namespace present
 {
@@ -43,9 +44,37 @@ namespace present
                 g_device->uiRender(data);
         }
 
+        void uiRenderAtSize(ImDrawData *data, uint32_t width, uint32_t height)
+        {
+            if (data && data->Valid && data->DisplaySize.x > 0.0f && data->DisplaySize.y > 0.0f)
+            {
+                ImDrawData scaled = *data;
+                scaled.FramebufferScale = ImVec2(width / data->DisplaySize.x, height / data->DisplaySize.y);
+                uiRender(&scaled);
+            }
+        }
+
         std::atomic<float> g_displayAspect{4.0f / 3.0f};
         int g_backendSetting = -1; // rhi::Backend; -1: the default
         int g_gpuSetting = 0;      // an rhi::Gpu id (0: the fastest card)
+        int g_outputHeight = 0;
+        bool g_limitOutput = false;
+
+        constexpr std::pair<int, int> cappedOutput(int width, int height, int maxHeight)
+        {
+            if (width <= 0 || height <= 0 || maxHeight <= 0)
+                return {width, height};
+            const int maxWidth = maxHeight * 16 / 9;
+            if (width <= maxWidth && height <= maxHeight)
+                return {width, height};
+            if (int64_t(width) * maxHeight >= int64_t(height) * maxWidth)
+                return {maxWidth, std::max(1, int(int64_t(height) * maxWidth / width))};
+            return {std::max(1, int(int64_t(width) * maxHeight / height)), maxHeight};
+        }
+        static_assert(cappedOutput(1920, 1080, 720) == std::pair{1280, 720});
+        static_assert(cappedOutput(1920, 1200, 720) == std::pair{1152, 720});
+        static_assert(cappedOutput(960, 540, 720) == std::pair{960, 540});
+        static_assert(cappedOutput(1920, 1080, 0) == std::pair{1920, 1080});
 
         rhi::Backend chooseBackend()
         {
@@ -95,6 +124,18 @@ namespace present
 
     void setGpu(int id) { g_gpuSetting = id; }
 
+    void setOutputHeight(int height) { g_outputHeight = height; }
+
+    void limitOutputSize(int &width, int &height)
+    {
+        if (g_limitOutput)
+        {
+            const auto size = cappedOutput(width, height, g_outputHeight);
+            width = size.first;
+            height = size.second;
+        }
+    }
+
     int backend() { return static_cast<int>(g_device ? g_device->backend() : chooseBackend()); }
 
     bool backendNeedsVulkanWindow() { return chooseBackend() == rhi::Backend::Vulkan; }
@@ -110,6 +151,18 @@ namespace present
         desc.offscreen = platform::windowHidden();
         if (desc.backend == rhi::Backend::Metal && !desc.offscreen)
             desc.metalLayer = platform::metalLayer();
+        g_limitOutput = desc.metalLayer && g_outputHeight > 0;
+        if (g_limitOutput)
+        {
+            int windowWidth = 0, windowHeight = 0;
+            platform::windowSize(windowWidth, windowHeight);
+            if (windowWidth > 0 && windowHeight > 0)
+            {
+                width = windowWidth;
+                height = windowHeight;
+            }
+            limitOutputSize(width, height);
+        }
         desc.width = static_cast<uint32_t>(std::max(width, 1));
         desc.height = static_cast<uint32_t>(std::max(height, 1));
         // the API's validation layer: D3D11 debug layer (Graphics Tools), Vulkan's Khronos layer
@@ -233,16 +286,20 @@ namespace present
     void drawWindow(const Picture &picture, int srcWidth, int srcHeight, float aspect, int windowWidth, int windowHeight,
                     float frameAspect)
     {
+        limitOutputSize(windowWidth, windowHeight);
         if (windowWidth > 0 && windowHeight > 0)
             g_device->resize(static_cast<uint32_t>(windowWidth), static_cast<uint32_t>(windowHeight));
-        uint32_t w = 0, h = 0;
-        g_device->backbufferSize(w, h);
         rhi::PassDesc pass;
         pass.clearColor = true;
         pass.name = "window";
         g_device->beginPass(pass);
+        uint32_t w = 0, h = 0;
+        g_device->backbufferSize(w, h);
         drawPicture(picture, srcWidth, srcHeight, aspect, static_cast<int>(w), static_cast<int>(h), frameAspect);
-        uiRender(ImGui::GetDrawData());
+        if (g_limitOutput)
+            uiRenderAtSize(ImGui::GetDrawData(), w, h);
+        else
+            uiRender(ImGui::GetDrawData());
         g_device->endPass();
     }
 
@@ -316,12 +373,7 @@ namespace present
         pass.name = "capture";
         g_device->beginPass(pass);
         drawPicture(picture, srcWidth, srcHeight, aspect, width, height, frameAspect);
-        if (ImDrawData *data = ImGui::GetDrawData(); data && data->Valid && data->DisplaySize.x > 0.0f && data->DisplaySize.y > 0.0f)
-        {
-            ImDrawData scaled = *data; // the window's UI, stretched to the capture size
-            scaled.FramebufferScale = ImVec2(width / data->DisplaySize.x, height / data->DisplaySize.y);
-            uiRender(&scaled);
-        }
+        uiRenderAtSize(ImGui::GetDrawData(), static_cast<uint32_t>(width), static_cast<uint32_t>(height));
         g_device->endPass();
         g_captureRgba.resize(static_cast<size_t>(width) * height * 4);
         if (!g_device->readTexture(*g_captureTarget, 0, 0, static_cast<uint32_t>(width), static_cast<uint32_t>(height),
