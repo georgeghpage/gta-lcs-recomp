@@ -1,7 +1,23 @@
 """Small in-memory checks for the offline Metal report. No game or disc required."""
 import unittest
+from io import StringIO
+from unittest.mock import patch
 
-from metal_report import frame_summary, log_summary
+import perf_report
+from metal_report import HOST_COUNTS, HOST_TIMES, frame_summary, log_summary, trace_summary
+
+
+def host_frame(serial, start_ns, **extra):
+    values = dict.fromkeys((*HOST_COUNTS, *HOST_TIMES), 0)
+    values.update(id=serial, start_ns=start_ns, close_ns=start_ns + 5000000, game_epoch_ns=1000000000,
+                  view="drawable", sample_mask=5, buffers=1)
+    values.update(extra)
+    return "[metal-trace] frame " + " ".join(f"{key}={value}" for key, value in values.items()) + "\n"
+
+
+def buffer(serial, ordinal=1, status="ok", start=20.0, end=20.002, kind="present"):
+    return (f"[metal-trace] buffer frame={serial} ordinal={ordinal} kind={kind} status={status} "
+            f"start={start} end={end}\n")
 
 
 class MetalReportTest(unittest.TestCase):
@@ -35,6 +51,52 @@ class MetalReportTest(unittest.TestCase):
                      [dict(frame_ms=1, t_s=2), dict(frame_ms=1, t_s=1)]):
             with self.assertRaises(ValueError):
                 frame_summary(rows)
+
+    def test_old_csv_with_partial_tail(self):
+        csv = StringIO("t_s,frame_ms,vblanks,host_fps,gl_ms\n1,16.667,1,60,2.6\n2,16.667,1,0,0.0\n3,1")
+        with patch("builtins.open", return_value=csv):
+            result = frame_summary(perf_report.load("old.csv", None, None))
+        self.assertEqual(result["samples"], 2)
+        self.assertEqual(result["timing_ms"]["gl_ms"]["samples"], 1)
+        self.assertEqual(result["longest_zero_host_fps_samples_ms"], 16.667)
+
+    def test_complete_split_frame_out_of_order(self):
+        summary = trace_summary([
+            buffer(2), buffer(1, 2, start=20.004, end=20.007),
+            host_frame(1, 2000000000, buffers=2), host_frame(2, 2020000000, view="offscreen"),
+            buffer(1, 1, kind="split"),
+        ])["window"]
+        self.assertEqual(summary["views"], dict(drawable=1, offscreen=1))
+        self.assertEqual(summary["effective_sample_counts"], [1, 4])
+        self.assertEqual(summary["gpu_frame_sum_ms"]["samples"], 2)
+        self.assertAlmostEqual(summary["gpu_frame_sum_ms"]["max"], 5.0)
+        self.assertAlmostEqual(summary["gpu_frame_span_ms"]["max"], 7.0)
+        self.assertEqual(summary["host_gaps_over_16_67_ms"], 1)
+
+    def test_short_truncated_trace_keeps_unknown_gpu_times_visible(self):
+        report = trace_summary([
+            host_frame(1, 2000000000, buffers=6, dropped=1), buffer(1, 2, status="missing_time"),
+            buffer(1, 3, status="failed"), buffer(1, 4, status="no_buffer"), buffer(1, 5), buffer(2, kind="split"),
+            "[metal-trace] frame id=2",
+        ])
+        result = report["window"]
+        self.assertEqual(result["gpu_frame_sum_ms"]["samples"], 0)
+        self.assertEqual(result["gpu_buffer_ms"]["samples"], 1)
+        self.assertEqual(result["buffer_outcomes"], dict(ok=1, failed=1, missing_time=1, no_buffer=1, unreported=1))
+        self.assertEqual(result["operations"]["dropped"], 1)
+        self.assertEqual(report["whole_trace_integrity"]["buffers_without_frame_record"], 1)
+        self.assertEqual(report["whole_trace_integrity"]["malformed_or_duplicate_records"], 1)
+
+    def test_host_window_uses_host_start_and_game_epoch(self):
+        lines = [host_frame(1, 900000000, game_epoch_ns=0), host_frame(2, 2000000000),
+                 host_frame(3, 13000000000), buffer(3), buffer(2)]
+        whole = trace_summary(lines)
+        self.assertEqual(whole["window"]["host_start_gap_ms"]["max"], 11000)
+        window = trace_summary(lines, 1, 2)
+        self.assertEqual(window["window"]["host_frames"], 1)
+        self.assertEqual(window["window"]["gpu_buffer_ms"]["samples"], 1)
+        self.assertEqual(window["window"]["host_start_gap_ms"]["samples"], 0)
+        self.assertEqual(window["whole_trace_integrity"]["frames"], 3)
 
     def test_target_peak_includes_samples_without_summing_snapshots(self):
         result = log_summary([
@@ -74,6 +136,7 @@ class MetalReportTest(unittest.TestCase):
             "[rhi] metal: 1 redundant allocation clears avoided in this interval",
             "[rhi] metal per frame: 80 draws, 3.0 passes, 1.0 suspended, 6.0 KB uploaded; 12 ms compiling shaders so far",
             "[rhi] metal per frame: 70 draws, 4.0 passes, 2.0 suspended, 5.0 KB uploaded; 14 ms compiling shaders so far",
+            "[rhi] metal per frame: 65 draws, 3.0 passes, 1.0 suspended, 5.0 KB uploaded; 8 ms compiling libraries, 7 ms creating pipelines so far",
             "[host-spike] t=1.000 work 19.0 ms (cpu 2.0): events+tick 1.0",
             "[host-spike] t=2.000 work 16.0 ms (cpu 9.0): events+tick 2.0",
         ])
@@ -82,7 +145,9 @@ class MetalReportTest(unittest.TestCase):
         self.assertEqual(result["allocation_clears_avoided"], 4)
         self.assertEqual(result["block_lists_reused"], 8)
         self.assertEqual(result["block_lists_requested"], 11)
-        self.assertEqual(result["cumulative_library_ms"], 14)
+        self.assertEqual(result["legacy_combined_library_pipeline_ms"], 14)
+        self.assertEqual(result["cumulative_library_ms"], 8)
+        self.assertEqual(result["cumulative_pipeline_ms"], 7)
         self.assertEqual(result["max_interval_draws_per_frame"], 80)
         self.assertEqual(result["cpu_at_largest_spike_ms"], 2)
 

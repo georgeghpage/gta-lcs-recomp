@@ -18,6 +18,7 @@
 #include "Kernel/Stubs/MPEG.h"
 #include "ps2_host_backend.h"
 #include "render/presenter.h"
+#include "rhi/metal/host_trace.h" // [gta-recomp] opt-in Metal stage diagnostics
 #include "rhi/rhi.h" // [gta-recomp] backendName
 #include "ps2_iop_host.h"
 #include "ps2x/iop/iop_subsystem.h"
@@ -3359,12 +3360,15 @@ void PS2Runtime::run()
         double spikeCpuFrames = 0.0;
         SpikeClock::time_point spikeT[6];
         const bool spikeLead = platform::frameLeadRan();
+        if (rhi::metalTrace::enabled) // [gta-recomp] same monotonic origin as the game CSV on macOS
+            rhi::metalTrace::begin(ps2perf::recordingEpochNs());
         platform::pumpEvents(); // [gta-recomp]
         // [gta-recomp] host-paced game frames start on fresh input (ps2_present.h): here, unless the frame lead started
         // this one already, early enough to be ready now (below)
         if (!platform::frameLeadRan())
             ps2HostTick(false, platform::frameSlept());
         spikeT[0] = SpikeClock::now();
+        rhi::metalTrace::advance(rhi::metalTrace::Stage::Begin); // [gta-recomp]
         present::beginFrame();
         platform::beginFrame();
         spikeT[1] = SpikeClock::now();
@@ -3372,7 +3376,9 @@ void PS2Runtime::run()
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;
         const auto uploadStart = ps2x::hostNow();
+        rhi::metalTrace::advance(rhi::metalTrace::Stage::Upload); // [gta-recomp]
         UploadFrame(frameTex, shownTex, this, presentWidth, presentHeight);
+        rhi::metalTrace::advance(rhi::metalTrace::Stage::Overlay); // [gta-recomp]
         spikeT[2] = SpikeClock::now();
         if (spikeMs > 0.0)
             spikeCpuFrames = threadCpuMs() - spikeCpu1;
@@ -3460,7 +3466,9 @@ void PS2Runtime::run()
         int windowWidth = 0, windowHeight = 0;
         platform::windowSize(windowWidth, windowHeight);
         spikeT[3] = SpikeClock::now();
+        rhi::metalTrace::advance(rhi::metalTrace::Stage::Window); // [gta-recomp]
         present::drawWindow(shownTex, srcWidth, srcHeight, aspect, windowWidth, windowHeight, frameAspect);
+        rhi::metalTrace::advance(rhi::metalTrace::Stage::Capture); // [gta-recomp]
         spikeT[4] = SpikeClock::now();
 
         // [gta-recomp] control channel (runtime/ps2_control.h): screenshots render the same picture off-screen, so
@@ -3530,7 +3538,9 @@ void PS2Runtime::run()
         }
         ps2control::pump(capturePng, shootPng, [this] { requestStop(); });
         present::setFrameInputTime(gsHwShownInputNs()); // [gta-recomp] input-to-screen delay (PS2X_RHI_STATS)
+        rhi::metalTrace::advance(rhi::metalTrace::Stage::Present); // [gta-recomp]
         present::present();
+        rhi::metalTrace::advance(rhi::metalTrace::Stage::Pace); // [gta-recomp]
         spikeT[5] = SpikeClock::now();
         if (spikeMs > 0.0)
         {
@@ -3568,6 +3578,7 @@ void PS2Runtime::run()
             });
         }
         platform::waitNextFrame();
+        rhi::metalTrace::advance(rhi::metalTrace::Stage::Idle); // [gta-recomp]
 
         if (platform::quitRequested())
         {

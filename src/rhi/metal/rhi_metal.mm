@@ -19,6 +19,7 @@
 // - Objects freed while the GPU may still use them stay alive: command buffers retain what they use. Freed objects
 //   unbind themselves.
 #include "rhi/rhi.h"
+#include "rhi/metal/host_trace.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -27,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -218,6 +220,48 @@ namespace rhi
             }
         };
 
+        struct TraceFrame
+        {
+            uint64_t semaphoreNs = 0, commandNs = 0, drawableNs = 0, readbackNs = 0, commitNs = 0;
+            uint64_t libraryNs = 0, pipelineNs = 0;
+            unsigned libraries = 0, pipelineMisses = 0, pipelineFailures = 0, commandFailures = 0;
+            unsigned buffers = 0, dropped = 0, readbacks = 0, resolves = 0, resolveCopies = 0, suspensions = 0;
+            unsigned sampleMask = 0; // effective counts (Metal sample counts are powers of two)
+        };
+
+        struct TraceCompletions
+        {
+            struct Slot
+            {
+                uint64_t serial = 0;
+                unsigned ordinal = 0;
+                const char *kind = nullptr;
+                const char *status = nullptr;
+                double start = 0, end = 0;
+                std::atomic<bool> ready{false};
+            };
+            std::array<Slot, 64> slots;
+            size_t next = 0; // submission and draining are on the render thread
+
+            static void print(uint64_t serial, unsigned ordinal, const char *kind, const char *status, double start, double end)
+            {
+                std::fprintf(stderr, "[metal-trace] buffer frame=%llu ordinal=%u kind=%s status=%s start=%.9f end=%.9f\n",
+                             static_cast<unsigned long long>(serial), ordinal, kind, status, start, end);
+            }
+
+            void drain()
+            {
+                for (auto &slot : slots)
+                {
+                    if (!slot.ready.load(std::memory_order_acquire))
+                        continue;
+                    print(slot.serial, slot.ordinal, slot.kind, slot.status, slot.start, slot.end);
+                    slot.kind = nullptr;
+                    slot.ready.store(false, std::memory_order_relaxed);
+                }
+            }
+        };
+
         class MetalDevice final : public Device
         {
         public:
@@ -243,6 +287,12 @@ namespace rhi
                 m_frameSemaphore = dispatch_semaphore_create(kFrames);
                 m_debug = desc.debug;
                 m_stats = std::getenv("PS2X_RHI_STATS") != nullptr;
+                const char *trace = std::getenv("PS2X_METAL_TRACE");
+                if (trace && *trace == '1')
+                {
+                    m_completions = std::make_shared<TraceCompletions>();
+                    metalTrace::enabled = true;
+                }
                 const char *eager = std::getenv("PS2X_METAL_EAGER_CLEAR");
                 m_eagerClear = eager && *eager == '1';
                 m_width = std::max(1u, desc.width);
@@ -285,17 +335,27 @@ namespace rhi
             ~MetalDevice() override
             {
                 endEncoders();
-                if (m_cmd)
+                if (m_frameOpen)
                 {
-                    [m_cmd commit];
+                    commitCommandBuffer("shutdown", m_frameSemaphore);
                     [m_cmd waitUntilCompleted];
+                    if (m_completions)
+                        reportTrace("shutdown");
                     m_cmd = nil;
                 }
                 // let the frames in flight finish
-                for (uint32_t i = 0; i < kFrames; ++i)
-                    dispatch_semaphore_wait(m_frameSemaphore, DISPATCH_TIME_FOREVER);
-                for (uint32_t i = 0; i < kFrames; ++i)
-                    dispatch_semaphore_signal(m_frameSemaphore);
+                if (m_frameSemaphore)
+                {
+                    for (uint32_t i = 0; i < kFrames; ++i)
+                        dispatch_semaphore_wait(m_frameSemaphore, DISPATCH_TIME_FOREVER);
+                    for (uint32_t i = 0; i < kFrames; ++i)
+                        dispatch_semaphore_signal(m_frameSemaphore);
+                }
+                if (m_completions)
+                {
+                    m_completions->drain();
+                    metalTrace::enabled = false;
+                }
             }
 
             Backend backend() const override { return Backend::Metal; }
@@ -415,6 +475,8 @@ namespace rhi
                 auto &t = static_cast<MtlTexture &>(texture);
                 if (!width || !height || t.desc().samples > 1u)
                     return false;
+                if (m_completions)
+                    ++m_trace.readbacks;
                 const uint32_t bpp = bytesPerPixel(t.desc().format);
                 const size_t row = static_cast<size_t>(width) * bpp;
                 id<MTLBuffer> staging = [m_device newBufferWithLength:row * height options:MTLResourceStorageModeShared];
@@ -457,8 +519,13 @@ namespace rhi
             {
                 auto &s = static_cast<MtlTexture &>(src);
                 auto &d = static_cast<MtlTexture &>(dst);
-                if (s.desc().samples <= 1u || [s.texture sampleCount] <= 1u)
+                const unsigned samples = [s.texture sampleCount];
+                if (m_completions)
+                    m_trace.sampleMask |= samples;
+                if (s.desc().samples <= 1u || samples <= 1u)
                 {
+                    if (m_completions)
+                        ++m_trace.resolveCopies;
                     copyTexture(dst, 0, 0, src, 0, 0, s.desc().width, s.desc().height);
                     return;
                 }
@@ -478,6 +545,11 @@ namespace rhi
                     rp.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
                 }
                 ensureCommandBuffer();
+                if (m_completions)
+                {
+                    ++m_trace.resolves;
+                    m_trace.suspensions += m_enc != nil;
+                }
                 endEncoders();
                 [[m_cmd renderCommandEncoderWithDescriptor:rp] endEncoding];
                 ++m_suspendsThisFrame;
@@ -601,8 +673,14 @@ namespace rhi
                 options.languageVersion = MTLLanguageVersion3_0;
                 NSError *error = nil;
                 const auto start = std::chrono::steady_clock::now();
-                id<MTLLibrary> library = [m_device newLibraryWithSource:source options:options error:&error];
-                m_compileMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                id<MTLLibrary> library;
+                {
+                    metalTrace::TimedStage timing(metalTrace::Stage::Library, m_completions ? &m_trace.libraryNs : nullptr);
+                    library = [m_device newLibraryWithSource:source options:options error:&error];
+                }
+                m_libraryMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                if (m_completions)
+                    ++m_trace.libraries;
                 id<MTLFunction> fn = library ? [library newFunctionWithName:@"vcs_main"] : nil;
                 if (!fn)
                     std::fprintf(stderr, "[rhi] metal: shader of pipeline '%s' rejected: %s\n", pipelineName ? pipelineName : "?",
@@ -675,8 +753,17 @@ namespace rhi
                     rd.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
                 NSError *error = nil;
                 const auto start = std::chrono::steady_clock::now();
-                id<MTLRenderPipelineState> state = [m_device newRenderPipelineStateWithDescriptor:rd error:&error];
-                m_compileMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                id<MTLRenderPipelineState> state;
+                {
+                    metalTrace::TimedStage timing(metalTrace::Stage::Pipeline, m_completions ? &m_trace.pipelineNs : nullptr);
+                    state = [m_device newRenderPipelineStateWithDescriptor:rd error:&error];
+                }
+                m_pipelineMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+                if (m_completions)
+                {
+                    ++m_trace.pipelineMisses;
+                    m_trace.pipelineFailures += state == nil;
+                }
                 if (!state)
                     std::fprintf(stderr, "[rhi] metal: pipeline '%s' (colour %d, depth %d, x%u) failed: %s\n",
                                  p.desc.name ? p.desc.name : "?", static_cast<int>(color), static_cast<int>(depth), samples,
@@ -726,7 +813,10 @@ namespace rhi
                     else if (m_layer)
                     {
                         if (!m_drawable)
+                        {
+                            metalTrace::TimedStage timing(metalTrace::Stage::Drawable, m_completions ? &m_trace.drawableNs : nullptr);
                             m_drawable = [m_layer nextDrawable];
+                        }
                         if (!m_drawable)
                             m_passSkip = true; // occluded or minimised: nothing to draw into this frame
                         else
@@ -908,11 +998,9 @@ namespace rhi
                     if (m_drawable)
                         [m_cmd presentDrawable:m_drawable];
                 }
-                dispatch_semaphore_t sem = m_frameSemaphore;
-                [m_cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
-                  dispatch_semaphore_signal(sem);
-                }];
-                [m_cmd commit];
+                commitCommandBuffer("present", m_frameSemaphore);
+                if (m_completions)
+                    reportTrace(m_layer ? (m_drawable ? "drawable" : "no_drawable") : "offscreen");
                 m_cmd = nil;
                 m_drawable = nil;
                 m_frameOpen = false;
@@ -970,7 +1058,10 @@ namespace rhi
                 if (!m_frameOpen)
                 {
                     // at most kFrames frames in flight: the ring of the frame kFrames ago is free once it has passed
-                    dispatch_semaphore_wait(m_frameSemaphore, DISPATCH_TIME_FOREVER);
+                    {
+                        metalTrace::TimedStage timing(metalTrace::Stage::Semaphore, m_completions ? &m_trace.semaphoreNs : nullptr);
+                        dispatch_semaphore_wait(m_frameSemaphore, DISPATCH_TIME_FOREVER);
+                    }
                     m_frameOpen = true;
                     m_frameIndex = (m_frameIndex + 1u) % kFrames;
                     ++m_frameSerial;
@@ -978,7 +1069,10 @@ namespace rhi
                     m_vertexDirty = true;
                     m_constantsDirty = (1u << kUniformSlots) - 1u;
                 }
+                metalTrace::TimedStage timing(metalTrace::Stage::CommandBuffer, m_completions ? &m_trace.commandNs : nullptr);
                 m_cmd = [m_queue commandBuffer];
+                if (m_completions && !m_cmd)
+                    ++m_trace.commandFailures;
             }
 
             void endEncoders()
@@ -995,6 +1089,79 @@ namespace rhi
                 }
             }
 
+            uint64_t traceSerial() const { return std::max(m_lastTraceSerial + 1, metalTrace::serial); }
+
+            void commitCommandBuffer(const char *kind, dispatch_semaphore_t releaseFrame)
+            {
+                if (m_completions)
+                {
+                    const unsigned ordinal = ++m_trace.buffers;
+                    const uint64_t serial = traceSerial();
+                    if (!m_cmd)
+                        TraceCompletions::print(serial, ordinal, kind, "no_buffer", 0, 0);
+                    else
+                    {
+                        auto completions = m_completions;
+                        const size_t index = completions->next++ % completions->slots.size();
+                        auto &slot = completions->slots[index];
+                        if (!slot.kind)
+                        {
+                            slot.serial = serial;
+                            slot.ordinal = ordinal;
+                            slot.kind = kind;
+                            [m_cmd addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+                              auto &finished = completions->slots[index];
+                              const double start = buffer.GPUStartTime, end = buffer.GPUEndTime;
+                              const bool success = buffer.status == MTLCommandBufferStatusCompleted;
+                              const bool valid = success && std::isfinite(start) && std::isfinite(end) && start > 0 && end >= start;
+                              finished.status = valid ? "ok" : (success ? "missing_time" : "failed");
+                              finished.start = valid ? start : 0;
+                              finished.end = valid ? end : 0;
+                              finished.ready.store(true, std::memory_order_release);
+                              if (releaseFrame)
+                                  dispatch_semaphore_signal(releaseFrame);
+                            }];
+                            // The trace handler now owns this frame's signal, after publishing the result.
+                            releaseFrame = nullptr;
+                        }
+                        else
+                            ++m_trace.dropped;
+                    }
+                }
+                if (releaseFrame)
+                {
+                    if (m_cmd)
+                        [m_cmd addCompletedHandler:^(id<MTLCommandBuffer>) {
+                          dispatch_semaphore_signal(releaseFrame);
+                        }];
+                    else
+                        dispatch_semaphore_signal(releaseFrame);
+                }
+                metalTrace::TimedStage timing(metalTrace::Stage::Commit, m_completions ? &m_trace.commitNs : nullptr);
+                [m_cmd commit];
+            }
+
+            void reportTrace(const char *view)
+            {
+                const uint64_t serial = traceSerial();
+                const bool inLoop = serial == metalTrace::serial;
+                const auto ns = [](uint64_t value) { return static_cast<unsigned long long>(value); };
+                std::fprintf(stderr,
+                             "[metal-trace] frame id=%llu view=%s start_ns=%llu game_epoch_ns=%llu close_ns=%llu "
+                             "buffers=%u dropped=%u command_failures=%u semaphore_ns=%llu command_ns=%llu drawable_ns=%llu "
+                             "readback_ns=%llu commit_ns=%llu library_ns=%llu pipeline_ns=%llu libraries=%u pipeline_misses=%u "
+                             "pipeline_failures=%u readbacks=%u resolves=%u resolve_copies=%u suspensions=%u sample_mask=%u\n",
+                             ns(serial), view, ns(inLoop ? metalTrace::startNs : 0), ns(inLoop ? metalTrace::gameEpochNs : 0),
+                             ns(metalTrace::nowNs()), m_trace.buffers, m_trace.dropped, m_trace.commandFailures,
+                             ns(m_trace.semaphoreNs), ns(m_trace.commandNs), ns(m_trace.drawableNs), ns(m_trace.readbackNs),
+                             ns(m_trace.commitNs), ns(m_trace.libraryNs), ns(m_trace.pipelineNs), m_trace.libraries,
+                             m_trace.pipelineMisses, m_trace.pipelineFailures, m_trace.readbacks, m_trace.resolves,
+                             m_trace.resolveCopies, m_trace.suspensions, m_trace.sampleMask);
+                m_lastTraceSerial = serial;
+                m_trace = {};
+                m_completions->drain();
+            }
+
             id<MTLBlitCommandEncoder> blitEncoder()
             {
                 ensureCommandBuffer();
@@ -1003,6 +1170,8 @@ namespace rhi
                     [m_enc endEncoding];
                     m_enc = nil;
                     ++m_suspendsThisFrame;
+                    if (m_completions)
+                        ++m_trace.suspensions;
                 }
                 if (!m_blit)
                     m_blit = [m_cmd blitCommandEncoder];
@@ -1015,8 +1184,13 @@ namespace rhi
                 if (!m_cmd)
                     return;
                 endEncoders();
-                [m_cmd commit];
-                [m_cmd waitUntilCompleted];
+                commitCommandBuffer("split", nullptr);
+                {
+                    metalTrace::TimedStage timing(metalTrace::Stage::Readback, m_completions ? &m_trace.readbackNs : nullptr);
+                    [m_cmd waitUntilCompleted];
+                }
+                if (m_completions)
+                    m_completions->drain();
                 m_cmd = nil;
                 ensureCommandBuffer();
             }
@@ -1024,6 +1198,11 @@ namespace rhi
             void clearNew(MtlTexture &t)
             {
                 ensureCommandBuffer();
+                if (m_completions)
+                {
+                    m_trace.sampleMask |= [t.texture sampleCount];
+                    m_trace.suspensions += m_enc != nil;
+                }
                 endEncoders();
                 if (m_inPass && m_passStarted)
                     ++m_suspendsThisFrame;
@@ -1075,6 +1254,8 @@ namespace rhi
                     rp.depthAttachment.storeAction = MTLStoreActionStore;
                 }
                 m_enc = [m_cmd renderCommandEncoderWithDescriptor:rp];
+                if (m_completions)
+                    m_trace.sampleMask |= m_passSamples;
                 if (m_pass.name)
                     m_enc.label = nsString(m_pass.name);
                 m_passStarted = true;
@@ -1233,8 +1414,8 @@ namespace rhi
                     return;
                 const double f = std::max<double>(1.0, static_cast<double>(m_statFrames));
                 std::fprintf(stderr, "[rhi] metal per frame: %.0f draws, %.1f passes, %.1f suspended, %.1f KB uploaded; %.0f ms "
-                                     "compiling shaders so far\n",
-                             m_statDraws / f, m_statPasses / f, m_statSuspends / f, m_uploadBytes / f / 1024.0, m_compileMs);
+                                     "compiling libraries, %.0f ms creating pipelines so far\n",
+                             m_statDraws / f, m_statPasses / f, m_statSuspends / f, m_uploadBytes / f / 1024.0, m_libraryMs, m_pipelineMs);
                 m_statFrames = m_statDraws = m_statSuspends = m_statPasses = 0;
                 std::fprintf(stderr, "[rhi] metal: %llu redundant allocation clears avoided in this interval\n",
                              static_cast<unsigned long long>(m_elidedClears));
@@ -1263,7 +1444,10 @@ namespace rhi
 
             std::unordered_map<const void *, id<MTLFunction>> m_functions;
             std::unordered_map<uint32_t, id<MTLDepthStencilState>> m_depthStates;
-            double m_compileMs = 0.0;
+            double m_libraryMs = 0.0, m_pipelineMs = 0.0;
+            std::shared_ptr<TraceCompletions> m_completions;
+            TraceFrame m_trace;
+            uint64_t m_lastTraceSerial = 0;
 
             // the frame
             id<MTLCommandBuffer> m_cmd = nil;

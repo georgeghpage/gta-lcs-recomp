@@ -11,6 +11,10 @@ data and fixes are expected in LCS at other addresses.
 
 ## Apple Silicon audit (2026-12-15)
 
+`PS2X_METAL_TRACE=1` records CPU waits and command-buffer completions in the Metal game log. The stall
+report includes the host stage even if that frame never reaches present. Use a paired game CSV and log with
+`tools/metal_report.py`. The trace is off by default. [Capture and report details](APPLE_SILICON_BASELINE.md#opt-in-metal-frame-trace)
+
 The [v0.1.7 pipeline and priorities](APPLE_SILICON_AUDIT.md) and [M2 offscreen recordings](APPLE_SILICON_BASELINE.md)
 distinguish Metal target size from output size. With 2560×1440 internal rendering and 4× MSAA,
 `PS2X_HW_RT_LOG` reported FBP 0 at 640×1472 guest pixels and 2560×4731 texels in seven samples.

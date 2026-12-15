@@ -55,7 +55,7 @@ The runner stopped at its time limits (124). Buffered tail samples can be lost. 
 - **Target extent.** All seven native target reports show FBP 0 at guest 640×1472, actual 2560×4731 and four samples. RGBA8 color payload is 2560 × 4731 × 4 bytes × 4 samples = 184.8 MiB. A full single-sample resolve would add 46.2 MiB if allocated. FBP 140 and 280 also appeared at 2560×1646. These are nominal sizes, excluding tiling, compression, spare textures, depth and other resources. They are neither measured RSS nor measured bandwidth.
 - **CPU.** A 7,660-sample GS interval in gsprof reported 51.3% condition-variable wait, 6.3% `UploadImage`, 4.0% `hashBytes`. These are sampled PCs including idle time. ThinLTO inlining limits attribution. A different interval showed 1.0% in `tiny_malloc_from_free_list`. A wait sample alone cannot establish lock contention.
 - **Texture traffic.** One base upload report recorded 1,464,269 whole transfers, 736,602 skipped. A nearby lazy-queue report showed 727,418 deferred and 722,534 made obsolete. Of 161,678 texture lookups, 161,628 hit. These independent log windows are approximate. Even skipped transfers currently pay the full hash. CSV `tex_uploads` counts texture creation records, not IMAGE transfers. Metal KB includes buffer updates. Over 3,200 GS draws per game frame appeared late in high, while the RHI logged roughly 3,900 draws per host frame. Extra passes, UI and different frame boundaries prevent a one-to-one comparison.
-- **Shaders and downloads from disc.** Last observed cumulative Metal library compilation totals were 268 / 93 / 583 / 873 ms in run order. These exclude lazy PSO construction. They do not establish that any individual hitch was shader compilation. One gsprof streaming report counted 129 reads, 13.4 MB, 403.8 ms reading. It measures service time across requests, without queue age or conversion latency.
+- **Shaders and downloads from disc.** The older Metal counter combined library compilation and pipeline creation. Its last printed totals were 268 / 93 / 583 / 873 ms in run order. The logs cannot identify the compilation phase of an individual hitch. One gsprof streaming report counted 129 reads, 13.4 MB, 403.8 ms reading. It measures service time across requests, without queue age or conversion latency.
 - **Unmeasured.** `gl_ms` is host wall time around `UploadFrame`. It is not GPU time. Worker/GS busy times are maintained internally but omitted from these CSVs. No per-asset latency distribution, GPU timestamps, process memory series, PCSX2 reference, Xcode Instruments trace, Metal HUD or frame capture was collected. Only Command Line Tools were found, with no `xctrace`. No cross-platform, multi-generation, save or mission validation was performed.
 
 ## Offline review
@@ -68,7 +68,26 @@ python3 tools/metal_report.py build/phase0/native.csv --log build/run/phase0-nat
 python3 tools/test_metal_report.py
 ```
 
-`metal_report.py` prints JSON. Only `csv_window` follows the time filter. `whole_log_only` keeps the independent diagnostic intervals separate. It sums reported transfers, lookups and audio drops, takes the maximum of cumulative shader time and reports the largest observed RGBA8 payload per framebuffer base. Missing data stays absent. An isolated zero host FPS sample is normal if a game interval contains no host tick. Consecutive zero samples in base covered 11.31 seconds.
+`metal_report.py` prints JSON. `csv_window` describes the selected game samples. `whole_log_only` sums printed transfers, lookups and audio drops, takes the maximum of cumulative compilation times and reports the largest observed RGBA8 payload per framebuffer base. An isolated zero host FPS sample is normal if a game interval contains no host tick. Consecutive zero samples in base covered 11.31 seconds.
+
+### Opt-in Metal frame trace
+
+`PS2X_METAL_TRACE=1` adds `[metal-trace]` lines to the game log. Leave it unset for normal play.
+Each host frame reports CPU wall time for semaphore and command-buffer acquisition, drawable acquisition,
+readback waits, submission, shader libraries and pipeline misses. It also reports operation counts and effective
+attachment sample counts. Setup work before the first present can appear in the first frame. The stall report
+names the last entered and completed host stages and can trigger while the game thread still advances.
+
+Command-buffer rows carry a host frame ID and within-frame ordinal. Readback splits and final submissions use
+the same IDs. GPU timestamps come from completion handlers. A bounded mailbox passes them to the host log
+writer. The report distinguishes dropped records, buffer failures, missing timestamps, offscreen work, frames
+without a drawable and partial traces. GPU sum and span percentiles include only frames with valid timestamps
+for all buffers. The sum describes command-buffer intervals and the span includes gaps between them.
+
+Pass the paired game CSV and log to `metal_report.py`. Its trace window selects host starts using the same
+monotonic epoch as the game CSV. Its integrity counts describe the whole trace, including completions without
+a frame record. Host intervals and game samples have different boundaries. `gl_ms` measures CPU wall time
+around `UploadFrame`. EE, worker, queue and GS timings overlap.
 
 Across printed base intervals, 6,076,783 of 13,010,801 whole transfers were skipped (46.71%), and 1,540,361 of 1,541,530 cache lookups hit (99.92%). Repeated binds and memo hits bypass those lookups. The audio logs recorded 562,598 dropped frames in base, 56,167 in gsprof, 46,413 in high and 69,845 in native, including startup. These totals cover different durations and exclude any unreported tail.
 

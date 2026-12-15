@@ -70,6 +70,7 @@ namespace ps2perf
 
         // EE thread
         uint64_t g_firstMarkNs = 0, g_lastMarkNs = 0, g_lastGameMarkNs = 0;
+        std::atomic<uint64_t> g_recordingEpochNs{0}; // [gta-recomp] t_s origin for opt-in host traces
         uint32_t g_vblanks = 0;
         // [gta-recomp] running totals for liveness() (the stall report, src/debug/watchdog.cpp): read from any thread
         std::atomic<uint64_t> g_totalGameFrames{0}, g_totalVBlanks{0};
@@ -288,6 +289,7 @@ namespace ps2perf
             if (!g_firstMarkNs)
             {
                 g_firstMarkNs = g_lastMarkNs = now;
+                g_recordingEpochNs.store(now, std::memory_order_relaxed); // [gta-recomp]
                 for (auto &p : g_phaseNs)
                     p.store(0, std::memory_order_relaxed);
                 for (auto &c : g_counters)
@@ -681,6 +683,11 @@ namespace ps2perf
     Liveness liveness()
     {
         return {g_totalGameFrames.load(std::memory_order_relaxed), g_totalVBlanks.load(std::memory_order_relaxed)};
+    }
+
+    uint64_t recordingEpochNs() // [gta-recomp]
+    {
+        return g_recordingEpochNs.load(std::memory_order_relaxed);
     }
 
     void hostFrame(double glMs)

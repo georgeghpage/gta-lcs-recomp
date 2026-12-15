@@ -3,6 +3,7 @@
 #include "game_info.h"
 #include "profiler.h"
 #include "ps2_runtime.h"
+#include "rhi/metal/host_trace.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_perf.h"
 
@@ -112,7 +113,9 @@ namespace vcs
             int reports = 0;
             ps2perf::Liveness last = ps2perf::liveness();
             auto lastFrameAt = std::chrono::steady_clock::now();
+            auto lastHostFrameAt = lastFrameAt;
             uint64_t vblanksAtLastFrame = last.vblanks;
+            uint64_t hostSerial = 0;
             bool reported = false;
             while (!runtime.isStopRequested() && reports < kMaxReports)
             {
@@ -121,18 +124,29 @@ namespace vcs
                 const auto at = std::chrono::steady_clock::now();
                 if (now.gameFrames != last.gameFrames)
                 {
-                    if (reported)
-                        std::fprintf(stderr, "[stall] game frames again after the stall (frame %llu)\n",
-                                     static_cast<unsigned long long>(now.gameFrames));
-                    reported = false;
                     lastFrameAt = at;
                     vblanksAtLastFrame = now.vblanks;
                     last = now;
+                }
+                const uint64_t host = rhi::metalTrace::progress.load(std::memory_order_relaxed);
+                if (hostSerial != host >> 16)
+                {
+                    hostSerial = host >> 16;
+                    lastHostFrameAt = at;
+                }
+                const double gameGap = std::chrono::duration<double>(at - lastFrameAt).count();
+                const double hostGap = std::chrono::duration<double>(at - lastHostFrameAt).count();
+                const bool gameStalled = now.gameFrames >= 100 && gameGap >= kStallSeconds;
+                const bool hostStalled = hostSerial && hostGap >= kStallSeconds;
+                if (!gameStalled && !hostStalled)
+                {
+                    if (reported)
+                        std::fprintf(stderr, "[stall] frame progress resumed (game frame %llu)\n",
+                                     static_cast<unsigned long long>(now.gameFrames));
+                    reported = false;
                     continue;
                 }
-                last.vblanks = now.vblanks;
-                const double stalled = std::chrono::duration<double>(at - lastFrameAt).count();
-                if (reported || now.gameFrames < 100 || stalled < kStallSeconds)
+                if (reported)
                     continue;
                 reported = true;
                 ++reports;
@@ -144,11 +158,18 @@ namespace vcs
                 // VBlanks going on: the EE runs and its threads wait (a semaphore, an event flag); none: the game
                 // thread is held in host code (a lock, a wait for the renderer) - its host stack says where
                 const uint64_t vblanks = now.vblanks - vblanksAtLastFrame;
-                std::string text = fmt("stall report: no game frame for %.1f s; %llu VBlanks since the last frame (%s); "
+                std::string text = fmt("stall report: game frame gap %.1f s, %llu VBlanks since the last frame, "
                                        "game frames so far %llu\n",
-                                       stalled, static_cast<unsigned long long>(vblanks),
-                                       vblanks > 60 ? "the EE runs: a guest wait" : "the EE stands still: host code",
+                                       gameGap, static_cast<unsigned long long>(vblanks),
                                        static_cast<unsigned long long>(now.gameFrames));
+                if (host)
+                {
+                    using rhi::metalTrace::Stage;
+                    text += fmt("Metal host frame %llu, age %.1f s, entered %s, last completed %s\n",
+                                static_cast<unsigned long long>(hostSerial), hostGap,
+                                rhi::metalTrace::name(static_cast<Stage>((host >> 8) & 255u)),
+                                rhi::metalTrace::name(static_cast<Stage>(host & 255u)));
+                }
                 text += "\n== game state (F3 panel)\n" + vcs::gameinfo::text();
                 for (int k = 0; k < 4; ++k)
                 {
@@ -164,7 +185,7 @@ namespace vcs
                 std::filesystem::create_directories(folder, ec);
                 const std::filesystem::path file = folder / (std::string("stall-") + stamp + ".txt");
                 std::ofstream(file, std::ios::binary) << text;
-                std::fprintf(stderr, "[stall] no game frame for %.1f s: report %s\n%s", stalled,
+                std::fprintf(stderr, "[stall] %s frame stalled: report %s\n%s", hostStalled ? "Metal host" : "game",
                              file.string().c_str(), text.c_str());
                 std::fflush(stderr);
             } })

@@ -21,7 +21,8 @@ STAGES = {"worker_ms": "render worker elapsed", "gs_ms": "GS stage elapsed",
 def load(path, t_from, t_to):
     rows = []
     with open(path, newline="") as f:
-        for r in csv.DictReader(f):
+        # The writer terminates each row. A killed game can leave the last numeric token truncated.
+        for r in csv.DictReader(line for line in f if line.endswith(("\n", "\r"))):
             if None in r.values() or None in r:  # last line cut off (game killed while recording)
                 continue
             row = {k: float(v) for k, v in r.items() if v != ""}

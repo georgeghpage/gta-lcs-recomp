@@ -93,6 +93,8 @@ namespace ps2perf
         uint64_t gameFrames = 0, vblanks = 0;
     };
     Liveness liveness();
+    // [gta-recomp] The monotonic nanosecond origin of t_s in the game CSV. Zero before the first mark.
+    uint64_t recordingEpochNs();
 
     // Main thread, once per host frame: how long the GPU renderer's command execution took.
     void hostFrame(double glMs);
