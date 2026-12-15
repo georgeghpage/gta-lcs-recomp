@@ -128,9 +128,28 @@ queued-writer check. Reusing the rectangle's block list alone grants no permissi
 overwrite or retirement. Saved data covers cache hits and total skips. It contains no paired verification
 for partial overwrites, palette changes, wrapping or target overlap on the newer source.
 
+`PS2X_RENDER_THREAD_LOG=1` counts contended GS producer reservations, consumer reads and drains.
+Each completed spin episode records whether work became ready during the spin, before the condition
+variable needed to wait, or after entering its wait path. The latter does not measure time physically
+parked. The older blocked-time reports cannot show whether shortening a spin would save CPU time.
+Spin limits, frame depth and pacing use the existing values.
+
 Across printed base intervals, 6,076,783 of 13,010,801 whole transfers were skipped (46.71%), and 1,540,361 of 1,541,530 cache lookups hit (99.92%). Repeated binds and memo hits bypass those lookups. The audio logs recorded 562,598 dropped frames in base, 56,167 in gsprof, 46,413 in high and 69,845 in native, including startup. These totals cover different durations and exclude any unreported tail.
 
 ## Regression design for a separate test host
+
+When hardware testing is authorized, compare the same executable with one environment switch changed per
+A/B pair. Keep the scene, camera, input, weather, 60 FPS cap, output, VSync and cache state matched.
+Compare scale at fixed MSAA, then MSAA at fixed scale. For resolve initialization use
+`PS2X_METAL_RESOLVE_INIT=0` versus `1` with `PS2X_METAL_EAGER_CLEAR` unset in both runs, so the separate
+GS target clear remains controlled. Match diagnostic switches between sides and compare short gameplay
+captures if the machine is within its normal thermal conditions.
+
+Include dense streets, driving, rain, trails, HUD and a pause transition. Check p99, misses against the
+16.67 ms budget, host gaps, GPU coverage and duration, queue waits, audio drops and underruns, nominal
+attachments, measured memory, image parity and thermal state. Confirm a reduction in allocation clears
+with the counter, then check the timing separately. Shift+F4 saves up to 600 preceding game samples on
+builds containing `8aa8b73`. Keep the paired game CSV and log from the same run.
 
 Use matching executable hashes, disc revision, a hash of an isolated card copy, game clock, mission flags, input by simulation tick, player pose/velocity, camera transform/FOV, time and weather. Record traffic count and random state when available. Reject mismatches, including a failed load, before comparing performance. Begin at original timing and 4:3. Use the same inputs on PCSX2 with enhancements disabled. Compare aligned lossless images, HUD and alpha masks, collisions, trajectory, animation events, mission transitions and audio onset/queue drift. Compare logical ticks rather than wall-clock timing between hosts. Separate visual enhancements from compatibility baselines. Never apply VCS script opcodes or save paths to LCS.
 

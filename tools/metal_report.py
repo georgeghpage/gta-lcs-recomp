@@ -87,6 +87,7 @@ PROBED = re.compile(r"\[upload\] pending compare \((?:verify|active)\): .*?, (\d
 PENDING_SKIP = re.compile(r"\[pending-skip\] would skip (\d+) identical, (\d+) differ")
 BINDINGS = re.compile(r"\[metal-bindings\] pipeline=(\d+)/(\d+) vertex=(\d+)/(\d+) constants=(\d+)/(\d+) "
                       r"textures=(\d+)/(\d+) samplers=(\d+)/(\d+)")
+SPINS = re.compile(r"\[gs-spin\] (producer|consumer|drain) attempts=(\d+) spin_ready=(\d+) lock_ready=(\d+) sleeps=(\d+)")
 TARGET_POOLS = re.compile(r"\[gs-target\] pools color_bytes=(\d+) depth_bytes=(\d+) resolve_bytes=(\d+) spare_bytes=(\d+) "
                           r"spares=(\d+) color_allocations=(\d+) spare_reuses=(\d+) spare_evictions=(\d+)")
 
@@ -252,6 +253,12 @@ def log_summary(lines):
         if m:
             for name, value in zip(("pending_skip_identical", "pending_skip_differ"), m.groups()):
                 out[name] = max(out.get(name, 0), int(value))
+        m = SPINS.search(line)
+        if m:
+            role, *values = m.groups()
+            counts = out.setdefault("gs_spins", {}).setdefault(role, {})
+            for name, value in zip(("attempts", "spin_ready", "lock_ready", "sleeps"), values):
+                counts[name] = counts.get(name, 0) + int(value)
         for pattern, names in ((UPLOAD, ("whole_transfers", "partial_transfers", "skipped_transfers")),
                                (BLOCKS, ("block_lists_reused", "block_lists_requested")),
                                (RECTS, ("pending_rects_reused", "pending_rects_checked", "pending_rect_mismatches")),

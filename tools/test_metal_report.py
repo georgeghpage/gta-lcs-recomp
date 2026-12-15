@@ -151,6 +151,17 @@ class MetalReportTest(unittest.TestCase):
         self.assertEqual(result["pending_skip_identical"], 60)
         self.assertEqual(result["pending_skip_differ"], 1)
 
+    def test_spin_outcomes_by_role(self):
+        result = log_summary([
+            "[gs-spin] producer attempts=3 spin_ready=1 lock_ready=0 sleeps=2",
+            "[gs-spin] producer attempts=6 spin_ready=1 lock_ready=2 sleeps=3",
+            "[gs-spin] consumer attempts=2 spin_ready=1 lock_ready=1 sleeps=0",
+            "[gs-spin] drain attempts=4 spin_ready=1 lock_ready=2 sleeps=1",
+        ])["gs_spins"]
+        self.assertEqual(result["producer"], dict(attempts=9, spin_ready=2, lock_ready=2, sleeps=5))
+        self.assertEqual(result["consumer"]["sleeps"], 0)
+        self.assertEqual(result["drain"]["attempts"], 4)
+
     def test_interval_sums_and_cumulative_times(self):
         result = log_summary([
             "[upload] whole 10 (8 KB) partial 2 (1 KB) skipped 4",

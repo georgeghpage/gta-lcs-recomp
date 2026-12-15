@@ -79,6 +79,15 @@ namespace ps2_render_worker
             return ahead;
         }
 
+        bool renderThreadLog() // [gta-recomp] existing opt-in interval log
+        {
+            static const bool on = [] {
+                const char *v = std::getenv("PS2X_RENDER_THREAD_LOG");
+                return v && *v && *v != '0';
+            }();
+            return on;
+        }
+
         // ---- [gta-recomp] the GS stage (see the header) ----
         // One producer (the worker), one consumer (the GS stage): records of a 64-byte header and a payload padded to 64
         // bytes in a ring; a record that would wrap is preceded by a skip record to the ring's end.
@@ -87,6 +96,27 @@ namespace ps2_render_worker
         constexpr uint64_t kGsHeaderBytes = 64u;
         constexpr uint32_t kGsSkip = 0xFFFFFFFFu, kGsRun = 0xFFFFFFFEu;
         static_assert(sizeof(GsCommand) <= kGsHeaderBytes, "header");
+
+        // [gta-recomp] One outcome per contended episode. A sleep means the CV predicate
+        // needed a wait, even if a wakeup was already on its way.
+        struct SpinStats
+        {
+            std::atomic<uint64_t> spinReady{0}, lockReady{0}, sleeps{0};
+
+            void afterSpin(bool slept)
+            {
+                (slept ? sleeps : lockReady).fetch_add(1, std::memory_order_relaxed);
+            }
+
+            void report(const char *role)
+            {
+                const auto spin = static_cast<unsigned long long>(spinReady.exchange(0, std::memory_order_relaxed));
+                const auto locked = static_cast<unsigned long long>(lockReady.exchange(0, std::memory_order_relaxed));
+                const auto sleep = static_cast<unsigned long long>(sleeps.exchange(0, std::memory_order_relaxed));
+                std::fprintf(stderr, "[gs-spin] %s attempts=%llu spin_ready=%llu lock_ready=%llu sleeps=%llu\n",
+                             role, spin + locked + sleep, spin, locked, sleep);
+            }
+        };
 
         struct GsStage
         {
@@ -98,6 +128,7 @@ namespace ps2_render_worker
             std::atomic<bool> consumerWaiting{false}, producerWaiting{false};
             std::atomic<uint32_t> drainWaiters{0};
             std::atomic<uint64_t> drains{0}, drainWaits{0}, drainWaitNs{0}; // [gta-recomp] PS2X_RENDER_THREAD_LOG
+            SpinStats producerSpins, consumerSpins, drainSpins;           // [gta-recomp] PS2X_RENDER_THREAD_LOG
             std::mutex mutex;
             std::condition_variable workCv, spaceCv, doneCv;
             bool started = false, stopping = false;
@@ -125,6 +156,7 @@ namespace ps2_render_worker
             t_onWorker = true;
             t_onGsStage = true;
             GsStage &g = gsState();
+            const bool logSpins = renderThreadLog(); // [gta-recomp]
             uint64_t busySince = 0;
             for (;;)
             {
@@ -148,11 +180,20 @@ namespace ps2_render_worker
                     {
                         std::unique_lock<std::mutex> lock(g.mutex);
                         g.consumerWaiting.store(true, std::memory_order_seq_cst);
-                        g.workCv.wait(lock, [&] { return g.tail.load(std::memory_order_seq_cst) != head || g.stopping; });
+                        bool slept = false; // [gta-recomp]
+                        g.workCv.wait(lock, [&] {
+                            const bool ready = g.tail.load(std::memory_order_seq_cst) != head || g.stopping;
+                            slept |= !ready;
+                            return ready;
+                        });
                         g.consumerWaiting.store(false, std::memory_order_relaxed);
+                        if (logSpins)
+                            g.consumerSpins.afterSpin(slept);
                         if (g.tail.load(std::memory_order_seq_cst) == head)
                             break; // stopping, nothing left
                     }
+                    else if (logSpins)
+                        g.consumerSpins.spinReady.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
                 if (!busySince)
@@ -210,6 +251,7 @@ namespace ps2_render_worker
         {
             if (ready())
                 return;
+            const bool logSpins = renderThreadLog(); // [gta-recomp]
             // [gta-recomp] Time only contended reservations and frame bounds.
             const uint64_t start = nowNs();
             for (int i = 0; i < 2000; ++i)
@@ -217,14 +259,23 @@ namespace ps2_render_worker
                 ps2x::cpuRelax();
                 if (ready())
                 {
+                    if (logSpins)
+                        g.producerSpins.spinReady.fetch_add(1, std::memory_order_relaxed);
                     ps2perf::addWorkerGsWait(nowNs() - start);
                     return;
                 }
             }
             std::unique_lock<std::mutex> lock(g.mutex);
             g.producerWaiting.store(true, std::memory_order_seq_cst);
-            g.spaceCv.wait(lock, ready);
+            bool slept = false; // [gta-recomp]
+            g.spaceCv.wait(lock, [&] {
+                const bool available = ready();
+                slept |= !available;
+                return available;
+            });
             g.producerWaiting.store(false, std::memory_order_relaxed);
+            if (logSpins)
+                g.producerSpins.afterSpin(slept);
             ps2perf::addWorkerGsWait(nowNs() - start);
         }
 
@@ -285,11 +336,7 @@ namespace ps2_render_worker
         // Caller holds the lock.
         void maybeLog(State &s)
         {
-            static const bool log = [] {
-                const char *v = std::getenv("PS2X_RENDER_THREAD_LOG");
-                return v && *v && *v != '0';
-            }();
-            if (!log)
+            if (!renderThreadLog())
                 return;
             const auto now = ps2x::hostNow();
             if (now - s.lastLog < std::chrono::seconds(5))
@@ -307,6 +354,9 @@ namespace ps2_render_worker
                 GsStage &g = gsState(); // [gta-recomp] the GS stage drained by the worker (front-end calls that need it idle)
                 std::fprintf(stderr, "; GS stage drains %llu (%llu waited, %.1f ms/s)\n", (unsigned long long)g.drains.exchange(0),
                              (unsigned long long)g.drainWaits.exchange(0), g.drainWaitNs.exchange(0) / 1e6 / secs);
+                g.producerSpins.report("producer");
+                g.consumerSpins.report("consumer");
+                g.drainSpins.report("drain");
             }
             s.items = s.frames = s.postWaits = s.postWaitNs = s.fenceWaitNs = 0u;
             for (size_t r = 0; r < kReasons; ++r)
@@ -489,6 +539,7 @@ namespace ps2_render_worker
         auto done = [&] { return g.head.load(std::memory_order_seq_cst) >= target; };
         if (done())
             return;
+        const bool logSpins = renderThreadLog(); // [gta-recomp]
         const uint64_t start = nowNs();
         g.drainWaits.fetch_add(1u, std::memory_order_relaxed);
         struct Account
@@ -506,14 +557,24 @@ namespace ps2_render_worker
         for (int i = 0; i < 4000; ++i)
         {
             if (done())
+            {
+                if (logSpins)
+                    g.drainSpins.spinReady.fetch_add(1, std::memory_order_relaxed);
                 return;
+            }
             ps2x::cpuRelax();
         }
         std::unique_lock<std::mutex> lock(g.mutex);
         g.drainWaiters.fetch_add(1u, std::memory_order_seq_cst);
+        bool slept = false; // [gta-recomp]
         while (!done())
+        {
+            slept = true;
             ps2x::waitFor(g.doneCv, lock, std::chrono::milliseconds(1)); // (the stage notifies when idle; the timeout is a guard)
+        }
         g.drainWaiters.fetch_sub(1u, std::memory_order_seq_cst);
+        if (logSpins)
+            g.drainSpins.afterSpin(slept);
     }
 
     std::vector<uint8_t> takeBuffer(size_t want)
