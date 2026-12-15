@@ -22,8 +22,21 @@ logs also show an unresolved loss of host frames in a separate 1× run. No guest
 The launcher runs the game in its build directory (`launcher/model/tasks.cpp`). F3 displays the
 overlay. F4 starts or stops `perf_YYYYMMDD_HHMMSS.csv` in that directory, and the log contains
 `[perf] recording to` when it starts. On keyboards with media keys use Fn+F4. The HUD's SUBMIT
-is host time around `UploadFrame`. The appended `worker_ms` and `gs_ms` are concurrent busy
-times accumulated between game samples. They can overlap the EE phases and one another.
+is host time around `UploadFrame`. The appended `worker_ms` and `gs_ms` count elapsed
+time including waits. They can overlap the EE phases and one another. `worker_gs_wait_ms`
+includes the worker's GS ring, frame limit and drain waits. `frame_queue_ms` measures
+from frame build completion through queue admission, including locking and pacing,
+even with the GS thread disabled. These timers publish on completion. Compare windows,
+since a wait and its enclosing work can land on different rows.
+
+The manual M2 capture `perf_20261215_204711.csv` on 08c0ca8 spans 281 game samples
+(4.683 s). It held 60.0 FPS with p99 16.721 ms, worst 19.158 ms and zero audio underruns.
+280 rows show 11 draws and none recorded texture creation. It cannot establish a
+dense-scene speedup. A 123,026.328 ms GS entry at t=131.4994 s came from accumulating
+until the command ring emptied. The GS stage now also accounts at each completed frame.
+The offline reports flag batches longer than the selected window and omit that mean.
+The old first log summary included pre-F4 samples (1,846 draws per frame). Summaries
+now cover only recorded rows, oldest first, including a short final window on close.
 
 The one-second F3 display used adjacent timestamp gaps and kept prepending to a vector.
 Replaying the saved base timestamps from seconds 10–30 offline gives a median 240 samples

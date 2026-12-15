@@ -189,7 +189,14 @@ namespace ps2_render_worker
                             std::fprintf(stderr, "[gs-stage] command failed (unknown exception)\n");
                     }
                     if (c.type == kGsRun && c.b)
+                    {
+                        // [gta-recomp] A paced producer can keep the ring nonempty for minutes.
+                        // Publish completed frames even in that case. Start the next interval
+                        // only if we receive another command, as after an idle flush.
+                        ps2perf::addGsStageTime(nowNs() - busySince);
+                        busySince = 0;
                         g.framesPending.fetch_sub(1u, std::memory_order_seq_cst);
+                    }
                 }
                 g.head.store(head + size, std::memory_order_seq_cst);
                 if (g.producerWaiting.load(std::memory_order_seq_cst))
@@ -201,16 +208,24 @@ namespace ps2_render_worker
         template <typename Ready>
         void gsWaitProducer(GsStage &g, Ready ready)
         {
+            if (ready())
+                return;
+            // [gta-recomp] Time only contended reservations and frame bounds.
+            const uint64_t start = nowNs();
             for (int i = 0; i < 2000; ++i)
             {
-                if (ready())
-                    return;
                 ps2x::cpuRelax();
+                if (ready())
+                {
+                    ps2perf::addWorkerGsWait(nowNs() - start);
+                    return;
+                }
             }
             std::unique_lock<std::mutex> lock(g.mutex);
             g.producerWaiting.store(true, std::memory_order_seq_cst);
             g.spaceCv.wait(lock, ready);
             g.producerWaiting.store(false, std::memory_order_relaxed);
+            ps2perf::addWorkerGsWait(nowNs() - start);
         }
 
         void gsStart(GsStage &g)
@@ -480,7 +495,13 @@ namespace ps2_render_worker
         {
             GsStage &g;
             uint64_t start;
-            ~Account() { g.drainWaitNs.fetch_add(nowNs() - start, std::memory_order_relaxed); }
+            ~Account()
+            {
+                const uint64_t elapsed = nowNs() - start;
+                g.drainWaitNs.fetch_add(elapsed, std::memory_order_relaxed);
+                if (t_onWorker) // [gta-recomp] EE fences also drain the GS ring.
+                    ps2perf::addWorkerGsWait(elapsed);
+            }
         } account{g, start};
         for (int i = 0; i < 4000; ++i)
         {

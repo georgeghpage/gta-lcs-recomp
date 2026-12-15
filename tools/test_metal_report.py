@@ -15,6 +15,21 @@ class MetalReportTest(unittest.TestCase):
         self.assertEqual(result["underruns"], 4)
         self.assertEqual(result["mean_per_sample"], dict(worker_ms=1.5))
 
+    def test_batch_includes_time_before_recording(self):
+        rows = [dict(t_s=130, frame_ms=16.7, gs_ms=0, worker_ms=16),
+                dict(t_s=131, frame_ms=16.7, gs_ms=123026.328, worker_ms=17)]
+        result = frame_summary(rows)
+        self.assertIn("123026.328", result["timing_warnings"]["gs_ms"])
+        self.assertEqual(result["mean_per_sample"], dict(worker_ms=16.5))
+        self.assertEqual(result["samples"], 2)
+
+    def test_cross_frame_batch_and_queues(self):
+        rows = [dict(t_s=i, frame_ms=16, gs_ms=32 * i, worker_gs_wait_ms=6, frame_queue_ms=10)
+                for i in range(2)]
+        result = frame_summary(rows)
+        self.assertNotIn("timing_warnings", result)
+        self.assertEqual(result["mean_per_sample"], dict(gs_ms=16, worker_gs_wait_ms=6, frame_queue_ms=10))
+
     def test_invalid_window(self):
         for rows in ([], [dict(frame_ms=0)], [dict(frame_ms=-1)],
                      [dict(frame_ms=1, t_s=2), dict(frame_ms=1, t_s=1)]):

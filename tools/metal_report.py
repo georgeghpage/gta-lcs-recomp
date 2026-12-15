@@ -29,9 +29,14 @@ def frame_summary(rows):
         "frame_ms": {f"p{q}": perf_report.pct(frames, q / 100) for q in (50, 95, 99)},
         "max_frame_ms": frames[-1],
         "mean_per_sample": {k: perf_report.mean(rows, k) for k in (
-            *perf_report.PHASES, "worker_ms", "gs_ms", "draws", "tex_uploads",
+            *perf_report.PHASES, *perf_report.STAGES, "draws", "tex_uploads",
             "tex_decode_us", "tex_create_us", "gs_vu1") if k in rows[0]},
     }
+    warnings = perf_report.stage_warnings(rows)
+    if warnings:
+        result["timing_warnings"] = warnings
+        for key in warnings:
+            del result["mean_per_sample"][key]
     if "underruns" in rows[0]:
         result["underruns"] = sum(int(r["underruns"]) for r in rows)
     if "host_fps" in rows[0]:

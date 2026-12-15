@@ -55,13 +55,14 @@ namespace ps2perf
             float hostMaxMs = 0.0f; // [gta-recomp] the longest host frame among them (a presentation stall)
             float audioMs = 0.0f;
             uint32_t underruns = 0;
-            float workerMs = 0.0f; // [gta-recomp] render submission worker busy
-            float gsMs = 0.0f;     // [gta-recomp] its GS stage busy
+            float workerMs = 0.0f, gsMs = 0.0f; // [gta-recomp] elapsed, including waits
+            float workerGsWaitMs = 0.0f, frameQueueMs = 0.0f;
         };
 
         std::atomic<uint64_t> g_phaseNs[kPhases];
         std::atomic<uint64_t> g_workerNs{0};
         std::atomic<uint64_t> g_gsStageNs{0}; // [gta-recomp]
+        std::atomic<uint64_t> g_workerGsWaitNs{0}, g_frameQueueNs{0};
         std::atomic<uint64_t> g_counters[kCounters];
         std::atomic<uint64_t> g_hostFrames{0}, g_hostNs{0}, g_glNs{0};
         std::atomic<uint64_t> g_hostMaxNs{0}; // [gta-recomp]
@@ -81,7 +82,8 @@ namespace ps2perf
         FILE *g_csv = nullptr;
         std::string g_csvName;
         bool g_logFromEnv = false;
-        double g_lastSummaryT = 0.0;
+        size_t g_csvWindow = 0; // [gta-recomp] rows since the last summary in this recording
+        double g_csvWindowStart = 0.0;
 
         // main thread
         bool g_overlay = false;
@@ -101,19 +103,9 @@ namespace ps2perf
                 std::fprintf(g_csv, ",%s_ms", p);
             for (const char *c : kCounterNames)
                 std::fprintf(g_csv, ",%s", c);
-            // [gta-recomp] Append the worker and GS busy times, keeping existing columns in place.
-            std::fprintf(g_csv, ",host_fps,host_ms,gl_ms,audio_ms,underruns,host_max_ms,worker_ms,gs_ms\n");
+            // [gta-recomp] Keep existing columns in place.
+            std::fprintf(g_csv, ",host_fps,host_ms,gl_ms,audio_ms,underruns,host_max_ms,worker_ms,gs_ms,worker_gs_wait_ms,frame_queue_ms\n");
             std::fprintf(stderr, "[perf] recording to %s\n", name.c_str());
-        }
-
-        void closeCsv()
-        {
-            if (!g_csv)
-                return;
-            std::fclose(g_csv);
-            g_csv = nullptr;
-            std::fprintf(stderr, "[perf] recording saved: %s (summarise with: python tools/perf_report.py %s)\n", g_csvName.c_str(),
-                         g_csvName.c_str());
         }
 
         std::string timestampedName()
@@ -221,6 +213,35 @@ namespace ps2perf
             return r;
         }
 
+        // [gta-recomp] A manual F4 recording may start well after boot. Summarize
+        // only its own rows, in timestamp order so the audio level is current.
+        void logCsvWindow()
+        {
+            if (!g_csvWindow)
+                return;
+            const auto window = recent(g_csvWindow);
+            const Summary r = summarize(window);
+            std::fprintf(stderr,
+                         "[perf] t=%.0fs game %.1f fps (avg %.1f p95 %.1f max %.1f ms) vbl %.1f/s | ee game %.1f render %.1f iop %.1f wait %.1f ms"
+                         " | %.0f draws %.0fk verts %.0f tex %.0f tags %.0f vu1 | host %.0f fps gl %.1f ms | audio %.0f ms %llu underruns\n",
+                         window.back().t, r.fps, r.avgMs, r.p95, r.maxMs, r.vblanksPerS, r.phaseMs[0], r.phaseMs[1], r.phaseMs[2], r.phaseMs[3],
+                         r.counters[0], r.counters[1] / 1000.0, r.counters[2], r.counters[3], r.counters[4], r.hostFps, r.glMs,
+                         r.audioMs, static_cast<unsigned long long>(r.underruns));
+            std::fflush(g_csv);
+            g_csvWindow = 0;
+        }
+
+        void closeCsv()
+        {
+            if (!g_csv)
+                return;
+            logCsvWindow();
+            std::fclose(g_csv);
+            g_csv = nullptr;
+            std::fprintf(stderr, "[perf] recording saved: %s (summarise with: python tools/perf_report.py %s)\n", g_csvName.c_str(),
+                         g_csvName.c_str());
+        }
+
         void closeFrame(uint64_t now)
         {
             if (!g_firstMarkNs)
@@ -230,6 +251,11 @@ namespace ps2perf
                     p.store(0, std::memory_order_relaxed);
                 for (auto &c : g_counters)
                     c.store(0, std::memory_order_relaxed);
+                g_workerNs.store(0, std::memory_order_relaxed);
+                g_gsStageNs.store(0, std::memory_order_relaxed);
+                g_workerGsWaitNs.store(0, std::memory_order_relaxed);
+                g_frameQueueNs.store(0, std::memory_order_relaxed);
+                g_lastUnderruns = ps2AudioUnderrunCount();
                 g_vblanks = 0;
                 return;
             }
@@ -253,6 +279,8 @@ namespace ps2perf
             g_vblanks = 0;
             s.workerMs = static_cast<float>(g_workerNs.exchange(0, std::memory_order_relaxed) / 1e6);
             s.gsMs = static_cast<float>(g_gsStageNs.exchange(0, std::memory_order_relaxed) / 1e6);
+            s.workerGsWaitMs = static_cast<float>(g_workerGsWaitNs.exchange(0, std::memory_order_relaxed) / 1e6);
+            s.frameQueueMs = static_cast<float>(g_frameQueueNs.exchange(0, std::memory_order_relaxed) / 1e6);
             const uint64_t hostFrames = g_hostFrames.exchange(0, std::memory_order_relaxed);
             const uint64_t hostNs = g_hostNs.exchange(0, std::memory_order_relaxed);
             const uint64_t glNs = g_glNs.exchange(0, std::memory_order_relaxed);
@@ -285,29 +313,13 @@ namespace ps2perf
                 std::fprintf(g_csv, ",%.3f", p);
             for (uint32_t c : s.counters)
                 std::fprintf(g_csv, ",%u", c);
-            std::fprintf(g_csv, ",%.1f,%.3f,%.3f,%.1f,%u,%.3f,%.3f,%.3f\n", s.hostFps, s.hostMs, s.glMs, s.audioMs,
-                         s.underruns, s.hostMaxMs, s.workerMs, s.gsMs);
-            if (s.t - g_lastSummaryT >= 5.0)
-            {
-                // one line per 5 s on stderr, for logs of scripted runs
-                std::vector<Sample> window;
-                for (size_t i = 0; i < g_size; ++i)
-                {
-                    const Sample &x = g_ring[(g_head + kHistory - 1 - i) % kHistory];
-                    if (x.t <= g_lastSummaryT)
-                        break;
-                    window.push_back(x);
-                }
-                g_lastSummaryT = s.t;
-                const Summary r = summarize(window);
-                std::fprintf(stderr,
-                             "[perf] t=%.0fs game %.1f fps (avg %.1f p95 %.1f max %.1f ms) vbl %.1f/s | ee game %.1f render %.1f iop %.1f wait %.1f ms"
-                             " | %.0f draws %.0fk verts %.0f tex %.0f tags %.0f vu1 | host %.0f fps gl %.1f ms | audio %.0f ms %llu underruns\n",
-                             s.t, r.fps, r.avgMs, r.p95, r.maxMs, r.vblanksPerS, r.phaseMs[0], r.phaseMs[1], r.phaseMs[2], r.phaseMs[3],
-                             r.counters[0], r.counters[1] / 1000.0, r.counters[2], r.counters[3], r.counters[4], r.hostFps, r.glMs,
-                             r.audioMs, static_cast<unsigned long long>(r.underruns));
-                std::fflush(g_csv);
-            }
+            std::fprintf(g_csv, ",%.1f,%.3f,%.3f,%.1f,%u,%.3f,%.3f,%.3f,%.3f,%.3f\n", s.hostFps, s.hostMs, s.glMs, s.audioMs,
+                         s.underruns, s.hostMaxMs, s.workerMs, s.gsMs, s.workerGsWaitMs, s.frameQueueMs);
+            if (g_csvWindow == 0)
+                g_csvWindowStart = s.t - s.frameMs / 1000.0;
+            ++g_csvWindow;
+            if (s.t - g_csvWindowStart >= 5.0 || g_csvWindow == kHistory)
+                logCsvWindow();
         }
 
         // ---- overlay (main thread): Dear ImGui background draw list ---------------------------------------------
@@ -587,6 +599,16 @@ namespace ps2perf
     void addGsStageTime(uint64_t ns)
     {
         g_gsStageNs.fetch_add(ns, std::memory_order_relaxed);
+    }
+
+    void addWorkerGsWait(uint64_t ns)
+    {
+        g_workerGsWaitNs.fetch_add(ns, std::memory_order_relaxed);
+    }
+
+    void addFrameQueueTime(uint64_t ns)
+    {
+        g_frameQueueNs.fetch_add(ns, std::memory_order_relaxed);
     }
 
     PhaseScope::PhaseScope(Phase phase) noexcept : m_parent(t_current), m_start(nowNs()), m_childNs(0), m_phase(phase)

@@ -58,10 +58,11 @@ namespace ps2perf
 
     void add(Counter counter, uint64_t amount = 1u);
 
-    // The render submission worker (runtime/ps2_render_worker.h) was busy for `ns`: worker_ms per game frame. Any thread.
+    // [gta-recomp] Wall time in worker items and GS command batches, including waits.
     void addWorkerTime(uint64_t ns);
-    // [gta-recomp] The GS stage (runtime/ps2_render_worker.h) was busy for `ns`: gs_ms per game frame. Any thread.
     void addGsStageTime(uint64_t ns);
+    void addWorkerGsWait(uint64_t ns);   // worker waiting for GS ring space, frame bound or drain
+    void addFrameQueueTime(uint64_t ns); // built to queued on whichever thread ends the frame
 
     // Time spent until the scope ends goes to `phase` (nested scopes are subtracted from their parent).
     // EE thread only.

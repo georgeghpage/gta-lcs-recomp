@@ -5180,6 +5180,8 @@ namespace
                 ps2x::waitFor(m_queueCv, lock, std::chrono::milliseconds(100), [&] { return m_queue.size() < depth; });
                 m_frame->inputNs = PSPadBackend::lastInputNs();
                 m_frame->queuedNs = steadyNs();
+                // [gta-recomp] Includes the queue lock and pacing. Reuse the input-delay timestamps.
+                ps2perf::addFrameQueueTime(static_cast<uint64_t>(m_frame->queuedNs - m_frame->builtNs));
                 m_queue.push_back(std::move(m_frame));
             }
             m_frame = takeFreeFrame();
