@@ -131,13 +131,25 @@ class MetalReportTest(unittest.TestCase):
     def test_pending_compare_intervals(self):
         result = log_summary([
             "[upload] pending compare (verify): 10 probes, 8 matches, 2048 bytes matched, 1 disagreements",
-            "[upload] pending compare (verify): 3 probes, 1 matches, 512 bytes matched, 0 disagreements",
+            "[upload] pending compare (verify): 3 probes, 1 matches, 512 bytes matched, 0 disagreements, 1536 bytes probed",
         ])
         self.assertEqual(result, dict(compare_probes=13, compare_matches=9, compare_matched_bytes=2560,
-                                      compare_disagreements=1))
+                                      compare_disagreements=1, compare_failed_probes=4, compare_bytes_probed=1536))
         active = log_summary(["[upload] pending compare (active): 3 probes, 1 matches, 512 bytes matched, 0 disagreements"])
         self.assertEqual(active["compare_matches"], 1)
         self.assertNotIn("compare_disagreements", active)
+
+    def test_metal_bindings_and_pending_skip_cumulative_checks(self):
+        result = log_summary([
+            "[metal-bindings] pipeline=0/3 vertex=2/22 constants=0/22 textures=18/22 samplers=21/22 (identical/requested)",
+            "[metal-bindings] pipeline=1/4 vertex=4/21 constants=2/21 textures=10/21 samplers=12/21 (identical/requested)",
+            "[pending-skip] would skip 40 identical, 0 differ",
+            "[pending-skip] would skip 60 identical, 1 differ",
+        ])
+        self.assertEqual(result["metal_bindings"]["textures"], dict(identical=28, requested=43))
+        self.assertEqual(result["metal_bindings"]["pipeline"], dict(identical=1, requested=7))
+        self.assertEqual(result["pending_skip_identical"], 60)
+        self.assertEqual(result["pending_skip_differ"], 1)
 
     def test_interval_sums_and_cumulative_times(self):
         result = log_summary([

@@ -4678,6 +4678,7 @@ namespace
                     sameUploadRect(u->cmd, t) && !overlapsRenderTarget(first, last))
                 {
                     ++m_compareProbes;
+                    m_compareBytesProbed += sizeBytes; // [gta-recomp] memcmp input length, including misses
                     wouldSkip = std::memcmp(u->data.data(), data, sizeBytes) == 0 && soleQueuedWriter(u->blocks) == u;
                     if (wouldSkip)
                     {
@@ -5319,11 +5320,13 @@ namespace
             m_rectsReused = m_rectsChecked = m_rectMismatches = 0;
             if (m_compareProbes)
             {
-                std::fprintf(stderr, "[upload] pending compare (%s): %llu probes, %llu matches, %llu bytes matched, %llu disagreements\n",
+                std::fprintf(stderr, "[upload] pending compare (%s): %llu probes, %llu matches, %llu bytes matched, %llu disagreements, "
+                                     "%llu bytes probed\n",
                              m_pendingCompare == 2 ? "verify" : "active",
                              (unsigned long long)m_compareProbes, (unsigned long long)m_compareHits,
-                             (unsigned long long)m_compareBytes, (unsigned long long)m_compareMismatches);
-                m_compareProbes = m_compareHits = m_compareBytes = m_compareMismatches = 0;
+                             (unsigned long long)m_compareBytes, (unsigned long long)m_compareMismatches,
+                             (unsigned long long)m_compareBytesProbed);
+                m_compareProbes = m_compareHits = m_compareBytes = m_compareMismatches = m_compareBytesProbed = 0;
             }
             std::fprintf(stderr, "[upload] lazy: deferred %llu, written later %llu, made obsolete %llu, queued now %zu (%zu KB); forced by clut %llu, decode %llu, direct upload %llu, other %llu\n",
                          (unsigned long long)m_lazyDeferred, (unsigned long long)m_lazyWritten, (unsigned long long)m_lazyDropped,
@@ -6530,6 +6533,7 @@ namespace
             return !e ? 0 : *e == 'v' ? 2 : *e == '1' ? 1 : 0;
         }();
         uint64_t m_compareProbes = 0, m_compareHits = 0, m_compareBytes = 0, m_compareMismatches = 0;
+        uint64_t m_compareBytesProbed = 0; // [gta-recomp] compare work even when no skip succeeds
         std::unordered_map<uint64_t, uint64_t> m_texLru;  // key -> last frame used
         std::unordered_map<uint64_t, int> m_texTags;      // [gta-recomp] gsHwSetTextureTagger: a texture key's tag (GS stage)
         std::unordered_map<uint64_t, uint64_t> m_meshLru; // [gta-recomp] native draws' meshes: key -> last frame used

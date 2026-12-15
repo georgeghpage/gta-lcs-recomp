@@ -264,6 +264,68 @@ namespace rhi
             }
         };
 
+        struct BindingCount
+        {
+            uint64_t requested = 0, identical = 0;
+        };
+
+        template <typename T>
+        struct ObservedBinding
+        {
+            T last{};
+            bool valid = false;
+
+            void record(const T &value, BindingCount &count)
+            {
+                ++count.requested;
+                count.identical += valid && last == value;
+                last = value;
+                valid = true;
+            }
+        };
+
+        struct BindingTrace
+        {
+            struct PipelineState
+            {
+                id<MTLRenderPipelineState> pipeline = nil;
+                id<MTLDepthStencilState> depth = nil;
+                MTLDepthClipMode clip = MTLDepthClipModeClip;
+                bool operator==(const PipelineState &) const = default;
+            };
+            struct BufferSlice
+            {
+                id<MTLBuffer> buffer = nil;
+                size_t offset = 0;
+                bool operator==(const BufferSlice &) const = default;
+            };
+            struct EncoderState
+            {
+                ObservedBinding<PipelineState> pipeline;
+                ObservedBinding<BufferSlice> vertex;
+                std::array<ObservedBinding<BufferSlice>, kUniformSlots> constants;
+                std::array<ObservedBinding<id<MTLTexture>>, kTextureSlots> textures;
+                std::array<ObservedBinding<id<MTLSamplerState>>, kTextureSlots> samplers;
+            } encoder;
+            BindingCount pipeline, vertex, constants, textures, samplers;
+            std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+
+            void report()
+            {
+                const auto now = std::chrono::steady_clock::now();
+                if (now - last < std::chrono::seconds(5))
+                    return;
+                const auto n = [](uint64_t value) { return static_cast<unsigned long long>(value); };
+                std::fprintf(stderr, "[metal-bindings] pipeline=%llu/%llu vertex=%llu/%llu constants=%llu/%llu "
+                                     "textures=%llu/%llu samplers=%llu/%llu (identical/requested)\n",
+                             n(pipeline.identical), n(pipeline.requested), n(vertex.identical), n(vertex.requested),
+                             n(constants.identical), n(constants.requested), n(textures.identical), n(textures.requested),
+                             n(samplers.identical), n(samplers.requested));
+                pipeline = vertex = constants = textures = samplers = {};
+                last = now;
+            }
+        };
+
         class MetalDevice final : public Device
         {
         public:
@@ -295,6 +357,8 @@ namespace rhi
                     m_completions = std::make_shared<TraceCompletions>();
                     metalTrace::enabled = true;
                 }
+                if (const char *bindings = std::getenv("PS2X_METAL_BIND_STATS"); bindings && *bindings == '1')
+                    m_bindings = std::make_unique<BindingTrace>();
                 const char *eager = std::getenv("PS2X_METAL_EAGER_CLEAR");
                 m_eagerClear = eager && *eager == '1';
                 const char *resolveClear = std::getenv("PS2X_METAL_RESOLVE_INIT");
@@ -1048,6 +1112,8 @@ namespace rhi
                 m_frameOpen = false;
                 m_pipelineDirty = true;
                 reportStats();
+                if (m_bindings)
+                    m_bindings->report();
             }
 
             // ---- Dear ImGui: drawn through the RHI (render/ui_renderer.cpp) ----------------------------------------
@@ -1117,13 +1183,19 @@ namespace rhi
                     ++m_trace.commandFailures;
             }
 
+            void endRendering()
+            {
+                if (!m_enc)
+                    return;
+                [m_enc endEncoding];
+                m_enc = nil;
+                if (m_bindings)
+                    m_bindings->encoder = {};
+            }
+
             void endEncoders()
             {
-                if (m_enc)
-                {
-                    [m_enc endEncoding];
-                    m_enc = nil;
-                }
+                endRendering();
                 if (m_blit)
                 {
                     [m_blit endEncoding];
@@ -1210,8 +1282,7 @@ namespace rhi
                 ensureCommandBuffer();
                 if (m_enc)
                 {
-                    [m_enc endEncoding];
-                    m_enc = nil;
+                    endRendering();
                     ++m_suspendsThisFrame;
                     if (m_completions)
                         ++m_trace.suspensions;
@@ -1318,9 +1389,13 @@ namespace rhi
                     id<MTLRenderPipelineState> state = variant(*m_pipeline, m_passColorFormat, m_passDepthFormat, m_passSamples);
                     if (!state)
                         return false;
+                    id<MTLDepthStencilState> depth = depthState(m_pipeline->desc.depth, m_passDepth != nil);
+                    const MTLDepthClipMode clip = m_pipeline->desc.depthClip ? MTLDepthClipModeClip : MTLDepthClipModeClamp;
+                    if (m_bindings && m_enc)
+                        m_bindings->encoder.pipeline.record({state, depth, clip}, m_bindings->pipeline);
                     [m_enc setRenderPipelineState:state];
-                    [m_enc setDepthStencilState:depthState(m_pipeline->desc.depth, m_passDepth != nil)];
-                    [m_enc setDepthClipMode:m_pipeline->desc.depthClip ? MTLDepthClipModeClip : MTLDepthClipModeClamp];
+                    [m_enc setDepthStencilState:depth];
+                    [m_enc setDepthClipMode:clip];
                     [m_enc setCullMode:MTLCullModeNone];
                     m_pipelineDirty = false;
                 }
@@ -1346,7 +1421,10 @@ namespace rhi
                         id<MTLBuffer> buf;
                         size_t offset;
                         resolveBuffer(*m_vertexBuffer, buf, offset);
-                        [m_enc setVertexBuffer:buf offset:offset + m_vertexOffset atIndex:kVertexBufferIndex];
+                        offset += m_vertexOffset;
+                        if (m_bindings && m_enc)
+                            m_bindings->encoder.vertex.record({buf, offset}, m_bindings->vertex);
+                        [m_enc setVertexBuffer:buf offset:offset atIndex:kVertexBufferIndex];
                     }
                     m_vertexDirty = false;
                 }
@@ -1358,6 +1436,8 @@ namespace rhi
                     size_t offset = 0;
                     if (m_constants[slot])
                         resolveBuffer(*m_constants[slot], buf, offset);
+                    if (m_bindings && m_enc)
+                        m_bindings->encoder.constants[slot].record({buf, offset}, m_bindings->constants);
                     [m_enc setVertexBuffer:buf offset:offset atIndex:slot];
                     [m_enc setFragmentBuffer:buf offset:offset atIndex:slot];
                 }
@@ -1369,8 +1449,14 @@ namespace rhi
                     id<MTLTexture> t = m_textures[slot].texture;
                     if (!t || t == m_passColor || t == m_passDepth) // D3D unbinds a texture that is the target: zeros
                         t = m_dummyTexture;
+                    id<MTLSamplerState> sampler = m_textures[slot].sampler ? m_textures[slot].sampler : m_defaultSampler;
+                    if (m_bindings && m_enc)
+                    {
+                        m_bindings->encoder.textures[slot].record(t, m_bindings->textures);
+                        m_bindings->encoder.samplers[slot].record(sampler, m_bindings->samplers);
+                    }
                     [m_enc setFragmentTexture:t atIndex:slot];
-                    [m_enc setFragmentSamplerState:m_textures[slot].sampler ? m_textures[slot].sampler : m_defaultSampler atIndex:slot];
+                    [m_enc setFragmentSamplerState:sampler atIndex:slot];
                 }
                 m_texturesDirty = 0;
                 return true;
@@ -1495,6 +1581,7 @@ namespace rhi
             std::unordered_map<uint32_t, id<MTLDepthStencilState>> m_depthStates;
             double m_libraryMs = 0.0, m_pipelineMs = 0.0;
             std::shared_ptr<TraceCompletions> m_completions;
+            std::unique_ptr<BindingTrace> m_bindings;
             TraceFrame m_trace;
             uint64_t m_lastTraceSerial = 0;
 

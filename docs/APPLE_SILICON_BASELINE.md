@@ -108,6 +108,26 @@ auxiliary effects, compression, allocation overhead and resources retained by in
 saved recordings contain no spare snapshots. The eight-entry policy stays in use pending evidence of unused
 oversized spares and measured allocation churn.
 
+### Submission and upload accounting
+
+`PS2X_METAL_BIND_STATS=1` reports identical and requested bindings that reach Metal's draw preparation,
+after the existing dirty flags have coalesced setters. It compares pipeline, depth state and depth clip
+together, buffer slices by Metal buffer and byte offset, and textures and samplers after the dummy/default
+substitutions. The observation resets whenever an encoder ends, including for blits. No bindings are
+suppressed. The saved logs contain no effective binding counts.
+
+Keep the texture checks in separate runs. With normal post-hash skipping enabled,
+`PS2X_HW_PENDING_COMPARE=verify` checks pre-hash candidates against the existing skip decision. Use
+`PS2X_HW_PENDING_SKIP=verify` separately to check the post-hash comparison, and `PS2X_HW_PENDING_BLOCKS=0`
+separately for the block-list reuse reference. Use `PS2X_HW_UPSTATS=1` for interval counts. The new
+`bytes probed` field sums input lengths passed to `memcmp`, including failed probes.
+
+The pre-hash candidate must be an entire upload with matching rectangle and live queue ID, no wrapped
+page range or target overlap, and the same latest writer for every block. Palette loads have their own
+queued-writer check. Reusing the rectangle's block list alone grants no permission to skip after an
+overwrite or retirement. Saved data covers cache hits and total skips. It contains no paired verification
+for partial overwrites, palette changes, wrapping or target overlap on the newer source.
+
 Across printed base intervals, 6,076,783 of 13,010,801 whole transfers were skipped (46.71%), and 1,540,361 of 1,541,530 cache lookups hit (99.92%). Repeated binds and memo hits bypass those lookups. The audio logs recorded 562,598 dropped frames in base, 56,167 in gsprof, 46,413 in high and 69,845 in native, including startup. These totals cover different durations and exclude any unreported tail.
 
 ## Regression design for a separate test host

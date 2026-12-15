@@ -83,6 +83,10 @@ BLOCKS = re.compile(r"\[upload\] block lists: (\d+) reused of (\d+) deferred")
 RECTS = re.compile(r"\[upload\] pending rectangles: (\d+) reused, (\d+) checked, (\d+) mismatches")
 COMPARE = re.compile(r"\[upload\] pending compare \((?:verify|active)\): (\d+) probes, (\d+) matches, (\d+) bytes matched")
 VERIFY = re.compile(r"\[upload\] pending compare \(verify\): .*?, (\d+) disagreements")
+PROBED = re.compile(r"\[upload\] pending compare \((?:verify|active)\): .*?, (\d+) bytes probed")
+PENDING_SKIP = re.compile(r"\[pending-skip\] would skip (\d+) identical, (\d+) differ")
+BINDINGS = re.compile(r"\[metal-bindings\] pipeline=(\d+)/(\d+) vertex=(\d+)/(\d+) constants=(\d+)/(\d+) "
+                      r"textures=(\d+)/(\d+) samplers=(\d+)/(\d+)")
 TARGET_POOLS = re.compile(r"\[gs-target\] pools color_bytes=(\d+) depth_bytes=(\d+) resolve_bytes=(\d+) spare_bytes=(\d+) "
                           r"spares=(\d+) color_allocations=(\d+) spare_reuses=(\d+) spare_evictions=(\d+)")
 
@@ -236,11 +240,24 @@ def log_summary(lines):
             for name, value in zip(("color_allocations", "spare_reuses", "spare_evictions"), m.groups()[5:]):
                 totals[name] = totals.get(name, 0) + int(value)
             pools["snapshots"] = pools.get("snapshots", 0) + 1
+        m = BINDINGS.search(line)
+        if m:
+            counts = out.setdefault("metal_bindings", {})
+            pairs = zip(m.groups()[::2], m.groups()[1::2])
+            for name, (identical, requested) in zip(("pipeline", "vertex", "constants", "textures", "samplers"), pairs):
+                binding = counts.setdefault(name, dict(identical=0, requested=0))
+                binding["identical"] += int(identical)
+                binding["requested"] += int(requested)
+        m = PENDING_SKIP.search(line)
+        if m:
+            for name, value in zip(("pending_skip_identical", "pending_skip_differ"), m.groups()):
+                out[name] = max(out.get(name, 0), int(value))
         for pattern, names in ((UPLOAD, ("whole_transfers", "partial_transfers", "skipped_transfers")),
                                (BLOCKS, ("block_lists_reused", "block_lists_requested")),
                                (RECTS, ("pending_rects_reused", "pending_rects_checked", "pending_rect_mismatches")),
                                (COMPARE, ("compare_probes", "compare_matches", "compare_matched_bytes")),
                                (VERIFY, ("compare_disagreements",)),
+                               (PROBED, ("compare_bytes_probed",)),
                                (BINDS, ("texture_lookups", "texture_hits")),
                                (AUDIO, ("audio_dropped_frames",)), (CLEARS, ("allocation_clears_avoided",)),
                                (RESOLVE_CLEARS, ("resolve_allocation_clears_avoided",))):
@@ -250,6 +267,8 @@ def log_summary(lines):
                     out[name] = out.get(name, 0) + int(value)
     if targets:
         out["largest_observed_color_target_by_fbp"] = targets
+    if "compare_probes" in out:
+        out["compare_failed_probes"] = out["compare_probes"] - out["compare_matches"]
     return out
 
 
