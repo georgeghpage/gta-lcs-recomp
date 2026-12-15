@@ -45,6 +45,29 @@ restores the original behavior. `PS2X_RHI_STATS=1` now counts avoided clears per
 interval. The change affects allocations, so steady-state savings may be zero.
 There is no post-change device measurement yet.
 
+### Checking queued re-sends before hashing
+
+The M2 base log reports 6,076,783 skipped whole transfers out of 13,010,801.
+Those skips still hash the incoming bytes. The GS sample includes 4.0% in
+`hashBytes` in one five-second window. The aggregate skip count includes
+page-generation hits and cannot predict the number of byte-comparison hits.
+
+The opt-in `PS2X_HW_PENDING_COMPARE=1` checks the last queued ID at the destination.
+Only an intact, byte-identical whole transfer with the same format, stride,
+rectangle, no target overlap and the latest writer of every block can return
+before hashing. No raw pointer survives queue retirement. Changed texels, palette
+replacements and competing writers fall through to the original checks.
+The default is off. `PS2X_HW_PENDING_SKIP=0` and its existing verification mode
+also disable this experiment.
+
+With `PS2X_HW_PENDING_COMPARE=verify`, keep every original decision and flag
+any proposal that the old code would have written. `PS2X_HW_UPSTATS=1` reports
+probe and match counts, matching byte totals and disagreements by interval.
+Only verification mode checks disagreements. A disagreement is a blocker.
+Before enabling by default, compare GS busy time, p99 and images with identical
+inputs, including dynamic textures and framebuffer feedback. Failed comparisons
+cost extra reads. No runtime benefit or visual parity has been measured yet.
+
 ## The disc
 
 - `SYSTEM.CNF`: `BOOT2 = cdrom0:\SLUS_214.23;1`, `VER = 1.01`, NTSC. The executable is 2,994,708 bytes, SHA-1

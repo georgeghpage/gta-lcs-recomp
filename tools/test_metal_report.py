@@ -31,6 +31,17 @@ class MetalReportTest(unittest.TestCase):
         self.assertNotIn("audio_dropped_frames", result)
         self.assertNotIn("allocation_clears_avoided", result)
 
+    def test_pending_compare_intervals(self):
+        result = log_summary([
+            "[upload] pending compare (verify): 10 probes, 8 matches, 2048 bytes matched, 1 disagreements",
+            "[upload] pending compare (verify): 3 probes, 1 matches, 512 bytes matched, 0 disagreements",
+        ])
+        self.assertEqual(result, dict(compare_probes=13, compare_matches=9, compare_matched_bytes=2560,
+                                      compare_disagreements=1))
+        active = log_summary(["[upload] pending compare (active): 3 probes, 1 matches, 512 bytes matched, 0 disagreements"])
+        self.assertEqual(active["compare_matches"], 1)
+        self.assertNotIn("compare_disagreements", active)
+
     def test_interval_sums_and_cumulative_times(self):
         result = log_summary([
             "[upload] whole 10 (8 KB) partial 2 (1 KB) skipped 4",

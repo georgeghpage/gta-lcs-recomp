@@ -4457,6 +4457,35 @@ namespace
                     }
                 }
             }
+            // [gta-recomp] Compare a still-live upload at the same destination before hashing.
+            // An ID is only a hint. The rectangle determines the block list, and a later partial
+            // writer can invalidate a block even when the live count hasn't changed.
+            static const int pendingSkip = [] {
+                const char *e = std::getenv("PS2X_HW_PENDING_SKIP");
+                return !e ? 1 : *e == '0' ? 0 : *e == 'v' ? 2 : 1;
+            }();
+            bool wouldSkip = false;
+            if (m_pendingCompare && pendingSkip == 1 && wholeTransfer && !m_pendingUploads.empty())
+            {
+                const auto at = m_uploadAt.find(t.bitbltbuf.dbp);
+                const PendingUpload *u = at == m_uploadAt.end() ? nullptr : pendingById(at->second.pendingId);
+                if (u && u->data.size() == sizeBytes && u->live == u->blocks.size() &&
+                    sameUploadRect(u->cmd, t) && !overlapsRenderTarget(first, last))
+                {
+                    ++m_compareProbes;
+                    wouldSkip = std::memcmp(u->data.data(), data, sizeBytes) == 0 && soleQueuedWriter(u->blocks) == u;
+                    if (wouldSkip)
+                    {
+                        ++m_compareHits;
+                        m_compareBytes += sizeBytes;
+                        if (m_pendingCompare == 1)
+                        {
+                            ++m_skippedUploads;
+                            return;
+                        }
+                    }
+                }
+            }
             if (wholeTransfer)
             {
                 uploadKey = mix64(mix64(0x51ull, t.bitbltbuf.dbp | (uint64_t(t.bitbltbuf.dbw) << 16) | (uint64_t(t.bitbltbuf.dpsm) << 24) |
@@ -4482,10 +4511,6 @@ namespace
             // sends a texture and then its CLUT into another block of the same page before every draw (~16,000 uploads
             // a frame in dense views, most of them the texture or CLUT just sent; docs/LCS.md "Dense views").
             // PS2X_HW_PENDING_SKIP=0: off; =verify: compared byte for byte instead of skipped ([pending-skip] lines).
-            static const int pendingSkip = [] {
-                const char *e = std::getenv("PS2X_HW_PENDING_SKIP");
-                return !e ? 1 : *e == '0' ? 0 : *e == 'v' ? 2 : 1;
-            }();
             if (pendingSkip && wholeTransfer && lazyUploadsEnabled() && !m_pendingUploads.empty() &&
                 (dpsm == GS_PSM_T4 || dpsm == GS_PSM_T8 || dpsm == GS_PSM_CT32 || dpsm == GS_PSM_CT16))
             {
@@ -4501,11 +4526,8 @@ namespace
                     std::sort(m_scratchTouched.begin(), m_scratchTouched.end());
                     m_scratchTouched.erase(std::unique(m_scratchTouched.begin(), m_scratchTouched.end()), m_scratchTouched.end());
                     const PendingUpload *u = soleQueuedWriter(m_scratchTouched);
-                    const GSTransferCommand &uc = u ? u->cmd : t;
                     if (u && u->hash == dataHash && u->data.size() == sizeBytes && u->live == u->blocks.size() &&
-                        u->blocks == m_scratchTouched && uc.bitbltbuf.dbp == t.bitbltbuf.dbp && uc.bitbltbuf.dbw == t.bitbltbuf.dbw &&
-                        uc.bitbltbuf.dpsm == dpsm && uc.trxpos.dsax == t.trxpos.dsax && uc.trxpos.dsay == t.trxpos.dsay &&
-                        uc.trxreg.rrw == t.trxreg.rrw && uc.trxreg.rrh == t.trxreg.rrh)
+                        u->blocks == m_scratchTouched && sameUploadRect(u->cmd, t))
                     {
                         if (pendingSkip == 1)
                         {
@@ -4524,12 +4546,15 @@ namespace
                     }
                 }
             }
+            // Verification runs the unmodified page and queued-writer checks above. Every proposed
+            // skip must have returned through one of them. A missed opportunity is harmless.
+            if (wouldSkip && ++m_compareMismatches == 1)
+                std::fprintf(stderr, "[upload] pending compare disagrees with reference at dbp %u\n", t.bitbltbuf.dbp);
+            uint64_t pendingId = kNoPending;
             if (wholeTransfer && sizeBytes != 0u && lazyUploadsEnabled() &&
                 (dpsm == GS_PSM_T4 || dpsm == GS_PSM_T8 || dpsm == GS_PSM_CT32 || dpsm == GS_PSM_CT16) && !overlapsRenderTarget(first, last))
             {
-                m_uploadRaster = raster;
-                m_uploadHash = dataHash;
-                deferUpload(data, sizeBytes);
+                pendingId = deferUpload(data, sizeBytes, raster, dataHash);
             }
             else
             {
@@ -4564,6 +4589,7 @@ namespace
             if (wholeTransfer)
             {
                 UploadInfo &info = m_uploadAt[t.bitbltbuf.dbp];
+                info.pendingId = pendingId;
                 info.hash = dataHash;
                 info.raster = raster;
                 info.dbw = t.bitbltbuf.dbw;
@@ -4581,6 +4607,13 @@ namespace
                 rec.first = first;
                 rec.gens.assign(m_pageGen + first, m_pageGen + last);
             }
+        }
+
+        static bool sameUploadRect(const GSTransferCommand &a, const GSTransferCommand &b)
+        {
+            return a.bitbltbuf.dbp == b.bitbltbuf.dbp && a.bitbltbuf.dbw == b.bitbltbuf.dbw &&
+                   a.bitbltbuf.dpsm == b.bitbltbuf.dpsm && a.trxpos.dsax == b.trxpos.dsax &&
+                   a.trxpos.dsay == b.trxpos.dsay && a.trxreg.rrw == b.trxreg.rrw && a.trxreg.rrh == b.trxreg.rrh;
         }
 
         static uint64_t transferBitsPerPixel(uint32_t psm)
@@ -4705,8 +4738,7 @@ namespace
             uint32_t raster = 0;          // [gta-recomp] the game's raster it sends (step 3d), 0 unknown
             uint64_t hash = 0;            // [gta-recomp] its data's hashBytes, 0 not taken (content keys)
         };
-        uint32_t m_uploadRaster = 0; // [gta-recomp] UploadImage -> deferUpload
-        uint64_t m_uploadHash = 0;   // [gta-recomp] UploadImage -> deferUpload: the data's hash when it was taken
+        static constexpr uint64_t kNoPending = ~uint64_t{0};
 
         static bool lazyUploadsEnabled()
         {
@@ -4785,7 +4817,7 @@ namespace
             }
         }
 
-        void deferUpload(const uint8_t *data, uint32_t sizeBytes)
+        uint64_t deferUpload(const uint8_t *data, uint32_t sizeBytes, uint32_t raster, uint64_t hash)
         {
             const GSTransferCommand &t = m_transfer;
             m_scratchTouched.clear();
@@ -4806,9 +4838,8 @@ namespace
             }
             PendingUpload pu;
             pu.cmd = t;
-            pu.raster = m_uploadRaster;
-            pu.hash = m_uploadHash;
-            m_uploadHash = 0;
+            pu.raster = raster;
+            pu.hash = hash;
             if (!m_uploadBufferPool.empty())
             {
                 pu.data = std::move(m_uploadBufferPool.back());
@@ -4836,6 +4867,7 @@ namespace
             if (m_pendingUploads.size() > 16384u || m_pendingBytes > (64u << 20))
                 materializeAll(); // bounded memory; deferring carries on afterwards
             reportLazyStats();
+            return id; // pendingById rejects this too if materializeAll just emptied the queue
         }
 
         // Writes the queued uploads touching `blocks` - and, to keep the order, every earlier queued upload overlapping
@@ -5034,6 +5066,14 @@ namespace
             if (!stats || ps2x::hostNow() - lastReport < std::chrono::seconds(5))
                 return;
             lastReport = ps2x::hostNow();
+            if (m_compareProbes)
+            {
+                std::fprintf(stderr, "[upload] pending compare (%s): %llu probes, %llu matches, %llu bytes matched, %llu disagreements\n",
+                             m_pendingCompare == 2 ? "verify" : "active",
+                             (unsigned long long)m_compareProbes, (unsigned long long)m_compareHits,
+                             (unsigned long long)m_compareBytes, (unsigned long long)m_compareMismatches);
+                m_compareProbes = m_compareHits = m_compareBytes = m_compareMismatches = 0;
+            }
             std::fprintf(stderr, "[upload] lazy: deferred %llu, written later %llu, made obsolete %llu, queued now %zu (%zu KB); forced by clut %llu, decode %llu, direct upload %llu, other %llu\n",
                          (unsigned long long)m_lazyDeferred, (unsigned long long)m_lazyWritten, (unsigned long long)m_lazyDropped,
                          m_pendingUploads.size(), m_pendingBytes >> 10, (unsigned long long)m_lazyWhy[0], (unsigned long long)m_lazyWhy[1],
@@ -6222,6 +6262,7 @@ namespace
         struct UploadInfo // [gta-recomp] last whole upload per base pointer (content-keyed textures)
         {
             uint64_t hash = 0;
+            uint64_t pendingId = kNoPending;
             uint32_t dbw = 0, dpsm = 0, x = 0, y = 0, w = 0, h = 0, first = 0;
             uint32_t raster = 0; // [gta-recomp] the game's raster it sent (RAM address), 0 unknown
             std::vector<uint32_t> gens;
@@ -6230,6 +6271,11 @@ namespace
         uint64_t m_bindCalls = 0, m_bindRepeats = 0, m_bindLookups = 0, m_bindLookupHits = 0; // [gta-recomp] PS2X_HW_UPSTATS
         std::unordered_map<uint32_t, UploadInfo> m_uploadAt;
         uint64_t m_skippedUploads = 0;
+        const int m_pendingCompare = [] {
+            const char *e = std::getenv("PS2X_HW_PENDING_COMPARE");
+            return !e ? 0 : *e == 'v' ? 2 : *e == '1' ? 1 : 0;
+        }();
+        uint64_t m_compareProbes = 0, m_compareHits = 0, m_compareBytes = 0, m_compareMismatches = 0;
         std::unordered_map<uint64_t, uint64_t> m_texLru;  // key -> last frame used
         std::unordered_map<uint64_t, int> m_texTags;      // [gta-recomp] gsHwSetTextureTagger: a texture key's tag (GS stage)
         std::unordered_map<uint64_t, uint64_t> m_meshLru; // [gta-recomp] native draws' meshes: key -> last frame used
