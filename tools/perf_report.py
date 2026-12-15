@@ -71,6 +71,10 @@ def main():
     for p in PHASES:
         m = mean(rows, p)
         print(f"  {p[:-3]:<7}{m:7.2f}  {100 * m / total if total else 0:5.1f}%  p95 {pct(sorted(r[p] for r in rows), .95):6.2f}")
+    for key, label in (("worker_ms", "render worker"), ("gs_ms", "GS stage")):
+        if all(key in r for r in rows):
+            values = sorted(r[key] for r in rows)
+            print(f"{label} busy (overlaps EE): {mean(rows, key):.2f} ms  p95 {pct(values, .95):.2f} ms")
     # Texture creations often average less than one per game frame after warmup.
     print("per frame: " + "  ".join(f"{c} {mean(rows, c):.3f}" if c == "tex_uploads"
                                     else f"{c} {mean(rows, c):.0f}" for c in COUNTERS))

@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <mutex>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -100,7 +101,8 @@ namespace ps2perf
                 std::fprintf(g_csv, ",%s_ms", p);
             for (const char *c : kCounterNames)
                 std::fprintf(g_csv, ",%s", c);
-            std::fprintf(g_csv, ",host_fps,host_ms,gl_ms,audio_ms,underruns,host_max_ms\n"); // [gta-recomp] host_max_ms
+            // [gta-recomp] Append the worker and GS busy times, keeping existing columns in place.
+            std::fprintf(g_csv, ",host_fps,host_ms,gl_ms,audio_ms,underruns,host_max_ms,worker_ms,gs_ms\n");
             std::fprintf(stderr, "[perf] recording to %s\n", name.c_str());
         }
 
@@ -151,18 +153,25 @@ namespace ps2perf
             double gsMs = 0.0;
         };
 
-        Summary summarize(const std::vector<Sample> &s)
+        // [gta-recomp] Keep the snapshot in order. Comparing adjacent samples instead of the newest
+        // one made the overlay include the entire graph whenever no single frame exceeded one second.
+        std::span<const Sample> lastSecond(std::span<const Sample> samples)
+        {
+            size_t first = samples.size();
+            while (first && samples.back().t - samples[first - 1].t <= 1.0)
+                --first;
+            return samples.subspan(first);
+        }
+
+        Summary summarize(std::span<const Sample> s, bool percentiles = true)
         {
             Summary r;
             r.frames = s.size();
             if (s.empty())
                 return r;
-            std::vector<float> ms;
-            ms.reserve(s.size());
             double vblanks = 0.0, hostW = 0.0;
             for (const Sample &x : s)
             {
-                ms.push_back(x.frameMs);
                 r.seconds += x.frameMs / 1000.0;
                 vblanks += x.vblanks;
                 for (size_t p = 0; p < kPhases; ++p)
@@ -197,6 +206,12 @@ namespace ps2perf
             r.avgMs = r.seconds * 1000.0 / n;
             r.fps = r.seconds > 0.0 ? n / r.seconds : 0.0;
             r.vblanksPerS = r.seconds > 0.0 ? vblanks / r.seconds : 0.0;
+            if (!percentiles)
+                return r;
+            std::vector<float> ms;
+            ms.reserve(s.size());
+            for (const Sample &x : s)
+                ms.push_back(x.frameMs);
             std::sort(ms.begin(), ms.end());
             auto pct = [&](double q) { return static_cast<double>(ms[std::min(ms.size() - 1, static_cast<size_t>(q * (ms.size() - 1) + 0.5))]); };
             r.p50 = pct(0.50);
@@ -270,7 +285,8 @@ namespace ps2perf
                 std::fprintf(g_csv, ",%.3f", p);
             for (uint32_t c : s.counters)
                 std::fprintf(g_csv, ",%u", c);
-            std::fprintf(g_csv, ",%.1f,%.3f,%.3f,%.1f,%u,%.3f\n", s.hostFps, s.hostMs, s.glMs, s.audioMs, s.underruns, s.hostMaxMs);
+            std::fprintf(g_csv, ",%.1f,%.3f,%.3f,%.1f,%u,%.3f,%.3f,%.3f\n", s.hostFps, s.hostMs, s.glMs, s.audioMs,
+                         s.underruns, s.hostMaxMs, s.workerMs, s.gsMs);
             if (s.t - g_lastSummaryT >= 5.0)
             {
                 // one line per 5 s on stderr, for logs of scripted runs
@@ -399,20 +415,13 @@ namespace ps2perf
         PanelRect drawOverlayPanel(const std::vector<Sample> &samples, bool recording, const std::string &csvName)
         {
             // numbers: the last second, and the graph window for percentiles
-            std::vector<Sample> lastSecond;
-            for (auto it = samples.rbegin(); it != samples.rend(); ++it)
-            {
-                if (!lastSecond.empty() && lastSecond.front().t - it->t > 1.0)
-                    break;
-                lastSecond.insert(lastSecond.begin(), *it);
-            }
-            const Summary now = summarize(lastSecond);
+            const Summary now = summarize(lastSecond(samples), false);
             const Summary win = summarize(samples);
             const Color white = rgba(235, 235, 235, 255), dim = rgba(170, 170, 175, 255);
             std::vector<Line> lines;
             const Color fpsColor = now.fps >= 55.0 ? rgba(120, 230, 120, 255) : now.fps >= 28.0 ? rgba(240, 210, 90, 255) : rgba(245, 100, 90, 255);
             lines.push_back({fmt("GAME  %5.1f fps  %5.1f ms   p95 %.1f  p99 %.1f  max %.1f", now.fps, now.avgMs, win.p95, win.p99, win.maxMs), fpsColor});
-            lines.push_back({fmt("VBLANK %4.1f/s   HOST %4.0f fps %4.1f ms   GPU %4.1f ms", now.vblanksPerS, now.hostFps, now.hostMs, now.glMs), white});
+            lines.push_back({fmt("VBLANK %4.1f/s   HOST %4.0f fps %4.1f ms   SUBMIT %4.1f ms", now.vblanksPerS, now.hostFps, now.hostMs, now.glMs), white});
             lines.push_back({fmt("EE ms   game %4.1f  render %4.1f  iop %4.1f  wait %4.1f", now.phaseMs[0], now.phaseMs[1], now.phaseMs[2],
                                  now.phaseMs[3]),
                              white});
@@ -735,15 +744,12 @@ namespace ps2perf
 
     std::string summaryLine()
     {
-        std::vector<Sample> lastSecond;
+        std::vector<Sample> samples;
         {
             std::lock_guard<std::mutex> lock(g_mutex);
-            for (const Sample &x : recent(kHistory))
-                lastSecond.push_back(x);
+            samples = recent(kHistory);
         }
-        while (lastSecond.size() > 1 && lastSecond.back().t - lastSecond.front().t > 1.0)
-            lastSecond.erase(lastSecond.begin());
-        const Summary r = summarize(lastSecond);
+        const Summary r = summarize(lastSecond(samples), false);
         return fmt("game_fps=%.1f frame_ms=%.1f vblank_per_s=%.1f game_ms=%.1f render_ms=%.1f iop_ms=%.1f wait_ms=%.1f draws=%.0f "
                    "verts=%.0f tex_uploads=%.0f dma_tags=%.0f vu1_programs=%.0f host_fps=%.0f gl_ms=%.1f audio_ms=%.0f",
                    r.fps, r.avgMs, r.vblanksPerS, r.phaseMs[0], r.phaseMs[1], r.phaseMs[2], r.phaseMs[3], r.counters[0], r.counters[1],

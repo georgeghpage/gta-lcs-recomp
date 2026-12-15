@@ -17,6 +17,21 @@ distinguish Metal target size from output size. With 2560×1440 internal renderi
 Check `rtFor`, `growRt` and the last reader of those rows before attempting to discard them. The
 logs also show an unresolved loss of host frames in a separate 1× run. No guest addresses changed.
 
+### Performance recording and the overlay
+
+The launcher runs the game in its build directory (`launcher/model/tasks.cpp`). F3 displays the
+overlay. F4 starts or stops `perf_YYYYMMDD_HHMMSS.csv` in that directory, and the log contains
+`[perf] recording to` when it starts. On keyboards with media keys use Fn+F4. The HUD's SUBMIT
+is host time around `UploadFrame`. The appended `worker_ms` and `gs_ms` are concurrent busy
+times accumulated between game samples. They can overlap the EE phases and one another.
+
+The one-second F3 display used adjacent timestamp gaps and kept prepending to a vector.
+Replaying the saved base timestamps from seconds 10–30 offline gives a median 240 samples
+in the old window and 61 with the same newest-sample cutoff as the control channel.
+At 240 samples the old insertion sequence relocates 28,680 existing elements. The new
+view moves zero to select that interval. The graph and its percentiles still cover up
+to 240 samples. This counts operations only, without timing an updated game build.
+
 ## The disc
 
 - `SYSTEM.CNF`: `BOOT2 = cdrom0:\SLUS_214.23;1`, `VER = 1.01`, NTSC. The executable is 2,994,708 bytes, SHA-1
