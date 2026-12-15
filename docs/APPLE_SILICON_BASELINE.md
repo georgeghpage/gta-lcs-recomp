@@ -92,7 +92,7 @@ around `UploadFrame`. EE, worker, queue and GS timings overlap.
 ### Target extent trace
 
 `PS2X_HW_TARGET_TRACE=1` reports Metal target extent changes in five-second intervals. For each framebuffer
-base it records the first old extent, last new extent and effective request, growth counts by source, and cases
+base it records the first and last extent transitions and the last effective request, growth counts by source, and cases
 where the remembered dropped size increased a request. A draw's scissor, clear's scissor, upload, post-effect
 write-back, native copy or pre-existing depth size can supply the request. Depth keys encode the Z base and
 the existing frame-scale and multisample groups.
@@ -135,6 +135,12 @@ parked. The older blocked-time reports cannot show whether shortening a spin wou
 Spin limits, frame depth and pacing use the existing values.
 
 Across printed base intervals, 6,076,783 of 13,010,801 whole transfers were skipped (46.71%), and 1,540,361 of 1,541,530 cache lookups hit (99.92%). Repeated binds and memo hits bypass those lookups. The audio logs recorded 562,598 dropped frames in base, 56,167 in gsprof, 46,413 in high and 69,845 in native, including startup. These totals cover different durations and exclude any unreported tail.
+
+The later launcher recording `perf_20261215_204711.csv` matches the local `08c0ca8` build stamp.
+Its launcher log identifies Apple M2 Metal, 4:3 and VSync enabled. The recorded log does not establish
+internal scale or MSAA for that session. Over 281 samples in 4.683 seconds it averaged 60 FPS with
+16.721 ms p99 and zero underruns. 280 samples had 11 draws. The single 123,026 ms GS batch included work
+outside this window, so it is excluded from the timing summary. This recording establishes a light workload.
 
 ## Regression design for a separate test host
 

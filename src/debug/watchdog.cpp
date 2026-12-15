@@ -165,10 +165,13 @@ namespace vcs
                 if (host)
                 {
                     using rhi::metalTrace::Stage;
-                    text += fmt("Metal host frame %llu, age %.1f s, entered %s, last completed %s\n",
-                                static_cast<unsigned long long>(hostSerial), hostGap,
-                                rhi::metalTrace::name(static_cast<Stage>((host >> 8) & 255u)),
-                                rhi::metalTrace::name(static_cast<Stage>(host & 255u)));
+                    const auto stage = fmt("Metal host frame %llu, age %.1f s, entered %s, last completed %s\n",
+                                           static_cast<unsigned long long>(hostSerial), hostGap,
+                                           rhi::metalTrace::name(static_cast<Stage>((host >> 8) & 255u)),
+                                           rhi::metalTrace::name(static_cast<Stage>(host & 255u)));
+                    // Capture the stage before the guest snapshot, which may need a lock held by a stalled thread.
+                    std::fprintf(stderr, "[stall] %s", stage.c_str());
+                    text += stage;
                 }
                 text += "\n== game state (F3 panel)\n" + vcs::gameinfo::text();
                 for (int k = 0; k < 4; ++k)

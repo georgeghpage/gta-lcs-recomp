@@ -831,6 +831,7 @@ namespace rhi
                 auto it = p.variants.find(key);
                 if (it != p.variants.end())
                     return it->second;
+                metalTrace::TimedStage timing(metalTrace::Stage::Pipeline, m_completions ? &m_trace.pipelineNs : nullptr);
                 MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
                 rd.vertexFunction = p.vs;
                 rd.fragmentFunction = p.ps;
@@ -859,11 +860,7 @@ namespace rhi
                     rd.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
                 NSError *error = nil;
                 const auto start = std::chrono::steady_clock::now();
-                id<MTLRenderPipelineState> state;
-                {
-                    metalTrace::TimedStage timing(metalTrace::Stage::Pipeline, m_completions ? &m_trace.pipelineNs : nullptr);
-                    state = [m_device newRenderPipelineStateWithDescriptor:rd error:&error];
-                }
+                id<MTLRenderPipelineState> state = [m_device newRenderPipelineStateWithDescriptor:rd error:&error];
                 m_pipelineMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
                 if (m_completions)
                 {

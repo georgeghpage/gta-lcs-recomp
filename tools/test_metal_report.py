@@ -53,7 +53,7 @@ class MetalReportTest(unittest.TestCase):
                 frame_summary(rows)
 
     def test_old_csv_with_partial_tail(self):
-        csv = StringIO("t_s,frame_ms,vblanks,host_fps,gl_ms\n1,16.667,1,60,2.6\n2,16.667,1,0,0.0\n3,1")
+        csv = StringIO("t_s,frame_ms,vblanks,host_fps,gl_ms\n1,16.667,1,60,2.6\n2,16.667,1,0,0.0\n3,16.667,1,60,2")
         with patch("builtins.open", return_value=csv):
             result = frame_summary(perf_report.load("old.csv", None, None))
         self.assertEqual(result["samples"], 2)

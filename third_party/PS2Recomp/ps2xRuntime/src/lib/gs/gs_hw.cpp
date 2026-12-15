@@ -1696,7 +1696,8 @@ namespace
                 std::array<unsigned, 6> grows{};
                 unsigned remembered = 0, drops = 0, dirtyResolves = 0, resolvesCreated = 0;
                 unsigned aliases = 0, feedback = 0, unknownReads = 0;
-                uint32_t firstW = 0, firstH = 0, lastW = 0, lastH = 0;
+                uint32_t firstW = 0, firstH = 0, firstNewW = 0, firstNewH = 0;
+                uint32_t lastOldW = 0, lastOldH = 0, lastW = 0, lastH = 0;
                 uint32_t lastRequestW = 0, lastRequestH = 0;
                 GrowthSource firstSource = GrowthSource::DrawScissor, lastSource = GrowthSource::DrawScissor;
                 uint32_t maxWriteEnd = 0, maxReadEnd = 0, maxReadAfterWriteEnd = 0;
@@ -1741,12 +1742,13 @@ namespace
                 std::fprintf(stderr,
                              "[gs-target] fbp=%u guest=%ux%u texels=%ux%u samples=%u color_bytes=%llu resolve_bytes=%llu "
                              "grows_draw=%u grows_clear=%u grows_upload=%u grows_post=%u grows_copy=%u grows_depth=%u remembered=%u "
-                             "first=%ux%u/%s last=%ux%u/%s request=%ux%u drops=%u dirty_resolves=%u resolve_allocations=%u "
+                             "first=%ux%u>%ux%u/%s last=%ux%u>%ux%u/%s request=%ux%u drops=%u dirty_resolves=%u resolve_allocations=%u "
                              "aliases=%u self_aliases=%u unknown_reads=%u write_end_upper=%u read_end_upper=%u read_after_write_end_upper=%u\n",
                              fbp, rt ? rt->w : 0u, rt ? rt->h : 0u, t ? t->desc().width : 0u, t ? t->desc().height : 0u,
                              t ? t->actualSamples() : 0u, number(bytes), number(resolved), stats.grows[0], stats.grows[1],
                              stats.grows[2], stats.grows[3], stats.grows[4], stats.grows[5], stats.remembered, stats.firstW, stats.firstH,
-                             stats.grew ? source[static_cast<size_t>(stats.firstSource)] : "-", stats.lastW, stats.lastH,
+                             stats.firstNewW, stats.firstNewH, stats.grew ? source[static_cast<size_t>(stats.firstSource)] : "-",
+                             stats.lastOldW, stats.lastOldH, stats.lastW, stats.lastH,
                              stats.grew ? source[static_cast<size_t>(stats.lastSource)] : "-", stats.lastRequestW, stats.lastRequestH,
                              stats.drops, stats.dirtyResolves, stats.resolvesCreated, stats.aliases, stats.feedback, stats.unknownReads,
                              stats.maxWriteEnd, stats.maxReadEnd, stats.maxReadAfterWriteEnd);
@@ -2027,8 +2029,12 @@ namespace
                 {
                     stats.firstW = rt.w;
                     stats.firstH = rt.h;
+                    stats.firstNewW = grown.w;
+                    stats.firstNewH = grown.h;
                     stats.firstSource = source;
                 }
+                stats.lastOldW = rt.w;
+                stats.lastOldH = rt.h;
                 stats.lastW = grown.w;
                 stats.lastH = grown.h;
                 stats.lastSource = source;
@@ -2058,18 +2064,21 @@ namespace
         Rt &rtFor(uint32_t fbp, uint32_t fbw, uint32_t minH, GrowthSource source)
         {
             Rt &rt = m_rts[fbp];
-            rt.fbp = fbp;
             uint32_t w = std::max<uint32_t>(fbw, 1u) * 64u, h = std::max<uint32_t>(minH, 512u);
             const Scale s = scaleFor(fbp, fbw);
             // [gta-recomp] re-made after a drop: at the size it had (the frame grows it there anyway, a copy at each step)
-            if (!rt.color && reuseTargets())
-                if (auto it = m_droppedSize.find(fbp); it != m_droppedSize.end() && it->second.scale == s)
-                {
-                    if (m_targetTrace && (it->second.w > w || it->second.h > h))
-                        ++m_targetTrace->color[fbp].remembered;
-                    w = std::max(w, it->second.w);
-                    h = std::max(h, it->second.h);
-                }
+            if (!rt.color)
+            {
+                rt.fbp = fbp;
+                if (reuseTargets())
+                    if (auto it = m_droppedSize.find(fbp); it != m_droppedSize.end() && it->second.scale == s)
+                    {
+                        if (m_targetTrace && (it->second.w > w || it->second.h > h))
+                            ++m_targetTrace->color[fbp].remembered;
+                        w = std::max(w, it->second.w);
+                        h = std::max(h, it->second.h);
+                    }
+            }
             growRt(rt, w, h, s, samplesFor(fbw), source);
             return rt;
         }
