@@ -51,6 +51,7 @@ SPIKE = re.compile(r"\[host-spike\].*? work ([\d.]+) ms \(cpu ([\d.]+)\)")
 UPLOAD = re.compile(r"\[upload\] whole (\d+) .*?partial (\d+) .*?skipped (\d+)")
 BINDS = re.compile(r"\[upload\] texture binds: .*?, (\d+) looked up \((\d+) found cached\)")
 AUDIO = re.compile(r"\[audio\] .*?dropped (\d+)")
+CLEARS = re.compile(r"\[rhi\] metal: (\d+) redundant allocation clears avoided in this interval")
 
 
 def log_summary(lines):
@@ -78,7 +79,7 @@ def log_summary(lines):
                 out.update(largest_host_spike_ms=wall, cpu_at_largest_spike_ms=cpu)
         for pattern, names in ((UPLOAD, ("whole_transfers", "partial_transfers", "skipped_transfers")),
                                (BINDS, ("texture_lookups", "texture_hits")),
-                               (AUDIO, ("audio_dropped_frames",))):
+                               (AUDIO, ("audio_dropped_frames",)), (CLEARS, ("allocation_clears_avoided",))):
             m = pattern.search(line)
             if m:
                 for name, value in zip(names, m.groups()):

@@ -32,6 +32,19 @@ At 240 samples the old insertion sequence relocates 28,680 existing elements. Th
 view moves zero to select that interval. The graph and its percentiles still cover up
 to 240 samples. This counts operations only, without timing an updated game build.
 
+### Metal target initialization
+
+In the M2 recording, FBP 0 reached 2560×4731 with four samples. Tracing
+`RhiExecutor::makeTarget` to `MetalDevice::createTexture` found two full clears for each
+new GS target. Metal created a dedicated clear encoder, then `makeTarget` issued a
+clear-only pass with the same zero color or depth. The first clear did not count
+toward the logged pass total. The new usage hint suppresses that encoder only for
+targets that promise this first pass. The normal clear still runs on every reuse.
+No extent, alias, resolve, depth or history rule changed. `PS2X_METAL_EAGER_CLEAR=1`
+restores the original behavior. `PS2X_RHI_STATS=1` now counts avoided clears per
+interval. The change affects allocations, so steady-state savings may be zero.
+There is no post-change device measurement yet.
+
 ## The disc
 
 - `SYSTEM.CNF`: `BOOT2 = cdrom0:\SLUS_214.23;1`, `VER = 1.01`, NTSC. The executable is 2,994,708 bytes, SHA-1

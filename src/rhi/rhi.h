@@ -28,6 +28,9 @@ namespace rhi
         UsageRenderTarget = 1u << 1,
         UsageDepth = 1u << 2,
         UsageDynamic = 1u << 3, // rewritten by the CPU often (whole texture)
+        // The caller clears the entire attachment before any read, draw or copy. A backend
+        // may omit its allocation-time clear. Never applies to reused textures.
+        UsageClearOnFirstPass = 1u << 4,
     };
 
     struct TextureDesc

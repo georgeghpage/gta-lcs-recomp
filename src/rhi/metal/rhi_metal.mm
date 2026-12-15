@@ -243,6 +243,8 @@ namespace rhi
                 m_frameSemaphore = dispatch_semaphore_create(kFrames);
                 m_debug = desc.debug;
                 m_stats = std::getenv("PS2X_RHI_STATS") != nullptr;
+                const char *eager = std::getenv("PS2X_METAL_EAGER_CLEAR");
+                m_eagerClear = eager && *eager == '1';
                 m_width = std::max(1u, desc.width);
                 m_height = std::max(1u, desc.height);
                 logGpus(all, device);
@@ -351,8 +353,15 @@ namespace rhi
                                   mipmapLevel:0
                                     withBytes:data
                                   bytesPerRow:rowPitch ? rowPitch : w * bpp];
+                // makeTarget immediately clears the whole attachment with a load action.
+                // Avoid a separate encoder, store and possible suspension for that same clear.
                 if (target)
-                    clearNew(*t); // new targets read zero, as D3D drivers give them
+                {
+                    if (m_eagerClear || data || mips || !(desc.usage & UsageClearOnFirstPass))
+                        clearNew(*t);
+                    else if (m_stats)
+                        ++m_elidedClears;
+                }
                 if (target && data)
                     updateTexture(*t, 0, 0, w, h, data, rowPitch);
                 if (mips && data)
@@ -1227,6 +1236,9 @@ namespace rhi
                                      "compiling shaders so far\n",
                              m_statDraws / f, m_statPasses / f, m_statSuspends / f, m_uploadBytes / f / 1024.0, m_compileMs);
                 m_statFrames = m_statDraws = m_statSuspends = m_statPasses = 0;
+                std::fprintf(stderr, "[rhi] metal: %llu redundant allocation clears avoided in this interval\n",
+                             static_cast<unsigned long long>(m_elidedClears));
+                m_elidedClears = 0;
                 m_uploadBytes = 0;
                 m_statStart = now;
             }
@@ -1243,6 +1255,8 @@ namespace rhi
             std::string m_adapterName;
             bool m_debug = false;
             bool m_stats = false;
+            bool m_eagerClear = false;
+            uint64_t m_elidedClears = 0;
             bool m_msaaClampReported = false;
             bool m_syncReported = false; // the first frame's mode is logged, and every change after
             uint32_t m_width = 1, m_height = 1;
