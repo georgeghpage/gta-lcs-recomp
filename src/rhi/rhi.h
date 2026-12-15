@@ -295,6 +295,9 @@ namespace rhi
                                  uint32_t width, uint32_t height) = 0;
         // a multisampled texture averaged into a single-sampled one of the same size and format
         virtual void resolveTexture(Texture &dst, Texture &src) = 0;
+        // Optional allocation with a full resolve already encoded as its first use.
+        // A null result leaves the caller to allocate and resolve via the normal path.
+        virtual std::unique_ptr<Texture> tryCreateResolvedTexture(const TextureDesc &, Texture &) { return nullptr; }
         // the mip chain of a texture made with mipLevels 0, from level 0
         virtual void generateMips(Texture &texture) = 0;
         // A sampled RGBA8 texture with its mip chain given: `levels[i]` is level i (max(1, width >> i) x max(1, height >>

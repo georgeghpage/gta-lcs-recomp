@@ -27,6 +27,7 @@
 #include <thread>
 #include <mutex>
 #include <map>
+#include <new>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1715,8 +1716,20 @@ namespace
             if (!rt.resolved || rt.resolved->desc().width != cd.width || rt.resolved->desc().height != cd.height)
             {
                 endPass();
-                rt.resolved = m_dev.createTexture({cd.width, cd.height, rhi::Format::RGBA8, rhi::UsageSampled | rhi::UsageRenderTarget,
-                                                   "gs target resolved"});
+                // [gta-recomp] The first reader needs the entire single-level image. Let a backend
+                // allocate and encode that full resolve as one operation before publishing it.
+                const rhi::TextureDesc desc{cd.width, cd.height, rhi::Format::RGBA8, rhi::UsageSampled | rhi::UsageRenderTarget,
+                                            "gs target resolved"};
+                if (auto resolved = m_dev.tryCreateResolvedTexture(desc, *rt.color))
+                {
+                    rt.resolved = std::move(resolved);
+                    rt.dirty = false;
+                    return *rt.resolved;
+                }
+                auto resolved = m_dev.createTexture(desc);
+                if (!resolved)
+                    throw std::bad_alloc();
+                rt.resolved = std::move(resolved);
                 rt.dirty = true;
             }
             if (rt.dirty)

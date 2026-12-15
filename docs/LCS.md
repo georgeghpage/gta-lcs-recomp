@@ -60,6 +60,10 @@ to 240 samples. This counts operations only, without timing an updated game buil
 
 ### Metal target initialization
 
+`PS2X_METAL_RESOLVE_INIT=1` skips the allocation clear on a fresh GS resolve texture when Metal can encode
+its full first write immediately. The GS still resolves every dirty source at its first read. The default uses the
+allocation clear, and `PS2X_METAL_EAGER_CLEAR=1` takes precedence over the experiment.
+
 In the M2 recording, FBP 0 reached 2560×4731 with four samples. Tracing
 `RhiExecutor::makeTarget` to `MetalDevice::createTexture` found two full clears for each
 new GS target. Metal created a dedicated clear encoder, then `makeTarget` issued a

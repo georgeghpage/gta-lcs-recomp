@@ -78,6 +78,7 @@ UPLOAD = re.compile(r"\[upload\] whole (\d+) .*?partial (\d+) .*?skipped (\d+)")
 BINDS = re.compile(r"\[upload\] texture binds: .*?, (\d+) looked up \((\d+) found cached\)")
 AUDIO = re.compile(r"\[audio\] .*?dropped (\d+)")
 CLEARS = re.compile(r"\[rhi\] metal: (\d+) redundant allocation clears avoided in this interval")
+RESOLVE_CLEARS = re.compile(r"\[rhi\] metal: (\d+) resolve allocation clears avoided in this interval")
 BLOCKS = re.compile(r"\[upload\] block lists: (\d+) reused of (\d+) deferred")
 RECTS = re.compile(r"\[upload\] pending rectangles: (\d+) reused, (\d+) checked, (\d+) mismatches")
 COMPARE = re.compile(r"\[upload\] pending compare \((?:verify|active)\): (\d+) probes, (\d+) matches, (\d+) bytes matched")
@@ -108,6 +109,8 @@ def read_trace(lines):
                 raise ValueError("duplicate field")
             if kind == "frame":
                 frame = {key: int(fields[key]) for key in HOST_FIELDS}
+                if "resolve_clears_avoided" in fields:
+                    frame["resolve_clears_avoided"] = int(fields["resolve_clears_avoided"])
                 frame["view"] = fields["view"]
                 serial = frame["id"]
                 if (serial < 1 or serial in frames or frame["view"] not in VIEWS
@@ -170,6 +173,7 @@ def trace_summary(lines, start=None, end=None):
             "host_frames": len(selected),
             "views": dict(Counter(f["view"] for f in selected)),
             "operations": {key: sum(f[key] for f in selected) for key in HOST_COUNTS},
+            "resolve_allocation_clears_avoided": sum(f.get("resolve_clears_avoided", 0) for f in selected),
             "effective_sample_counts": sorted({1 << bit for f in selected for bit in range(f["sample_mask"].bit_length())
                                                 if f["sample_mask"] & (1 << bit)}),
             "buffer_outcomes": dict(outcomes),
@@ -226,7 +230,8 @@ def log_summary(lines):
                                (COMPARE, ("compare_probes", "compare_matches", "compare_matched_bytes")),
                                (VERIFY, ("compare_disagreements",)),
                                (BINDS, ("texture_lookups", "texture_hits")),
-                               (AUDIO, ("audio_dropped_frames",)), (CLEARS, ("allocation_clears_avoided",))):
+                               (AUDIO, ("audio_dropped_frames",)), (CLEARS, ("allocation_clears_avoided",)),
+                               (RESOLVE_CLEARS, ("resolve_allocation_clears_avoided",))):
             m = pattern.search(line)
             if m:
                 for name, value in zip(names, m.groups()):

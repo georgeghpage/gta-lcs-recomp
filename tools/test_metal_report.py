@@ -63,7 +63,7 @@ class MetalReportTest(unittest.TestCase):
     def test_complete_split_frame_out_of_order(self):
         summary = trace_summary([
             buffer(2), buffer(1, 2, start=20.004, end=20.007),
-            host_frame(1, 2000000000, buffers=2), host_frame(2, 2020000000, view="offscreen"),
+            host_frame(1, 2000000000, buffers=2, resolve_clears_avoided=1), host_frame(2, 2020000000, view="offscreen"),
             buffer(1, 1, kind="split"),
         ])["window"]
         self.assertEqual(summary["views"], dict(drawable=1, offscreen=1))
@@ -72,6 +72,7 @@ class MetalReportTest(unittest.TestCase):
         self.assertAlmostEqual(summary["gpu_frame_sum_ms"]["max"], 5.0)
         self.assertAlmostEqual(summary["gpu_frame_span_ms"]["max"], 7.0)
         self.assertEqual(summary["host_gaps_over_16_67_ms"], 1)
+        self.assertEqual(summary["resolve_allocation_clears_avoided"], 1)
 
     def test_short_truncated_trace_keeps_unknown_gpu_times_visible(self):
         report = trace_summary([
@@ -134,6 +135,7 @@ class MetalReportTest(unittest.TestCase):
             "[upload] block lists: 8 reused of 11 deferred",
             "[rhi] metal: 3 redundant allocation clears avoided in this interval",
             "[rhi] metal: 1 redundant allocation clears avoided in this interval",
+            "[rhi] metal: 2 resolve allocation clears avoided in this interval",
             "[rhi] metal per frame: 80 draws, 3.0 passes, 1.0 suspended, 6.0 KB uploaded; 12 ms compiling shaders so far",
             "[rhi] metal per frame: 70 draws, 4.0 passes, 2.0 suspended, 5.0 KB uploaded; 14 ms compiling shaders so far",
             "[rhi] metal per frame: 65 draws, 3.0 passes, 1.0 suspended, 5.0 KB uploaded; 8 ms compiling libraries, 7 ms creating pipelines so far",
@@ -143,6 +145,7 @@ class MetalReportTest(unittest.TestCase):
         self.assertEqual(result["skipped_transfers"], 7)
         self.assertEqual(result["whole_transfers"], 18)
         self.assertEqual(result["allocation_clears_avoided"], 4)
+        self.assertEqual(result["resolve_allocation_clears_avoided"], 2)
         self.assertEqual(result["block_lists_reused"], 8)
         self.assertEqual(result["block_lists_requested"], 11)
         self.assertEqual(result["legacy_combined_library_pipeline_ms"], 14)

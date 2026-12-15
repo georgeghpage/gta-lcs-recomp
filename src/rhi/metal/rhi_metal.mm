@@ -226,6 +226,7 @@ namespace rhi
             uint64_t libraryNs = 0, pipelineNs = 0;
             unsigned libraries = 0, pipelineMisses = 0, pipelineFailures = 0, commandFailures = 0;
             unsigned buffers = 0, dropped = 0, readbacks = 0, resolves = 0, resolveCopies = 0, suspensions = 0;
+            unsigned resolveClearsAvoided = 0;
             unsigned sampleMask = 0; // effective counts (Metal sample counts are powers of two)
         };
 
@@ -295,6 +296,8 @@ namespace rhi
                 }
                 const char *eager = std::getenv("PS2X_METAL_EAGER_CLEAR");
                 m_eagerClear = eager && *eager == '1';
+                const char *resolveClear = std::getenv("PS2X_METAL_RESOLVE_INIT");
+                m_resolveInit = !m_eagerClear && resolveClear && *resolveClear == '1';
                 m_width = std::max(1u, desc.width);
                 m_height = std::max(1u, desc.height);
                 logGpus(all, device);
@@ -380,6 +383,11 @@ namespace rhi
             // ---- resources ----------------------------------------------------------------------------------------
             std::unique_ptr<Texture> createTexture(const TextureDesc &desc, const void *data, uint32_t rowPitch) override
             {
+                return createTextureImpl(desc, data, rowPitch, false);
+            }
+
+            std::unique_ptr<Texture> createTextureImpl(const TextureDesc &desc, const void *data, uint32_t rowPitch, bool resolveInit)
+            {
                 auto t = std::make_unique<MtlTexture>(this, desc);
                 const uint32_t w = std::max(1u, desc.width), h = std::max(1u, desc.height);
                 const bool msaa = desc.samples > 1u;
@@ -415,7 +423,7 @@ namespace rhi
                                   bytesPerRow:rowPitch ? rowPitch : w * bpp];
                 // makeTarget immediately clears the whole attachment with a load action.
                 // Avoid a separate encoder, store and possible suspension for that same clear.
-                if (target)
+                if (target && !resolveInit)
                 {
                     if (m_eagerClear || data || mips || !(desc.usage & UsageClearOnFirstPass))
                         clearNew(*t);
@@ -501,9 +509,17 @@ namespace rhi
             void copyTexture(Texture &dst, uint32_t dstX, uint32_t dstY, Texture &src, uint32_t srcX, uint32_t srcY, uint32_t width,
                              uint32_t height) override
             {
+                encodeCopy(dst, dstX, dstY, src, srcX, srcY, width, height);
+            }
+
+            bool encodeCopy(Texture &dst, uint32_t dstX, uint32_t dstY, Texture &src, uint32_t srcX, uint32_t srcY,
+                            uint32_t width, uint32_t height)
+            {
                 if (!width || !height)
-                    return;
+                    return false;
                 id<MTLBlitCommandEncoder> blit = blitEncoder();
+                if (!blit)
+                    return false;
                 [blit copyFromTexture:static_cast<MtlTexture &>(src).texture
                           sourceSlice:0
                           sourceLevel:0
@@ -513,21 +529,44 @@ namespace rhi
                      destinationSlice:0
                      destinationLevel:0
                     destinationOrigin:MTLOriginMake(dstX, dstY, 0)];
+                return true;
             }
 
-            void resolveTexture(Texture &dst, Texture &src) override
+            void resolveTexture(Texture &dst, Texture &src) override { encodeResolve(dst, src); }
+
+            std::unique_ptr<Texture> tryCreateResolvedTexture(const TextureDesc &desc, Texture &src) override
+            {
+                if (!m_resolveInit || desc.format != Format::RGBA8 || desc.samples != 1 || desc.mipLevels != 1 ||
+                    desc.usage != (UsageSampled | UsageRenderTarget))
+                    return nullptr;
+                id<MTLTexture> source = static_cast<MtlTexture &>(src).texture;
+                if (src.desc().samples <= 1 || src.desc().width != desc.width || src.desc().height != desc.height ||
+                    source.width != desc.width || source.height != desc.height || source.pixelFormat != MTLPixelFormatRGBA8Unorm ||
+                    source.mipmapLevelCount != 1 || source.arrayLength != 1 ||
+                    source.textureType != (source.sampleCount > 1 ? MTLTextureType2DMultisample : MTLTextureType2D))
+                    return nullptr;
+                auto dst = createTextureImpl(desc, nullptr, 0, true);
+                if (!dst || !encodeResolve(*dst, src))
+                    return nullptr;
+                if (m_stats)
+                    ++m_resolveClearsAvoided;
+                if (m_completions)
+                    ++m_trace.resolveClearsAvoided;
+                return dst;
+            }
+
+            bool encodeResolve(Texture &dst, Texture &src)
             {
                 auto &s = static_cast<MtlTexture &>(src);
                 auto &d = static_cast<MtlTexture &>(dst);
-                const unsigned samples = [s.texture sampleCount];
+                const unsigned samples = s.desc().samples > 1u ? [s.texture sampleCount] : 1u;
                 if (m_completions)
                     m_trace.sampleMask |= samples;
                 if (s.desc().samples <= 1u || samples <= 1u)
                 {
                     if (m_completions)
                         ++m_trace.resolveCopies;
-                    copyTexture(dst, 0, 0, src, 0, 0, s.desc().width, s.desc().height);
-                    return;
+                    return encodeCopy(dst, 0, 0, src, 0, 0, s.desc().width, s.desc().height);
                 }
                 MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
                 if (s.desc().format == Format::D32F)
@@ -551,8 +590,10 @@ namespace rhi
                     m_trace.suspensions += m_enc != nil;
                 }
                 endEncoders();
-                [[m_cmd renderCommandEncoderWithDescriptor:rp] endEncoding];
+                id<MTLRenderCommandEncoder> enc = [m_cmd renderCommandEncoderWithDescriptor:rp];
+                [enc endEncoding];
                 ++m_suspendsThisFrame;
+                return enc != nil;
             }
 
             void generateMips(Texture &texture) override
@@ -1150,13 +1191,14 @@ namespace rhi
                              "[metal-trace] frame id=%llu view=%s start_ns=%llu game_epoch_ns=%llu close_ns=%llu "
                              "buffers=%u dropped=%u command_failures=%u semaphore_ns=%llu command_ns=%llu drawable_ns=%llu "
                              "readback_ns=%llu commit_ns=%llu library_ns=%llu pipeline_ns=%llu libraries=%u pipeline_misses=%u "
-                             "pipeline_failures=%u readbacks=%u resolves=%u resolve_copies=%u suspensions=%u sample_mask=%u\n",
+                             "pipeline_failures=%u readbacks=%u resolves=%u resolve_copies=%u suspensions=%u sample_mask=%u "
+                             "resolve_clears_avoided=%u\n",
                              ns(serial), view, ns(inLoop ? metalTrace::startNs : 0), ns(inLoop ? metalTrace::gameEpochNs : 0),
                              ns(metalTrace::nowNs()), m_trace.buffers, m_trace.dropped, m_trace.commandFailures,
                              ns(m_trace.semaphoreNs), ns(m_trace.commandNs), ns(m_trace.drawableNs), ns(m_trace.readbackNs),
                              ns(m_trace.commitNs), ns(m_trace.libraryNs), ns(m_trace.pipelineNs), m_trace.libraries,
                              m_trace.pipelineMisses, m_trace.pipelineFailures, m_trace.readbacks, m_trace.resolves,
-                             m_trace.resolveCopies, m_trace.suspensions, m_trace.sampleMask);
+                             m_trace.resolveCopies, m_trace.suspensions, m_trace.sampleMask, m_trace.resolveClearsAvoided);
                 m_lastTraceSerial = serial;
                 m_trace = {};
                 m_completions->drain();
@@ -1420,6 +1462,10 @@ namespace rhi
                 std::fprintf(stderr, "[rhi] metal: %llu redundant allocation clears avoided in this interval\n",
                              static_cast<unsigned long long>(m_elidedClears));
                 m_elidedClears = 0;
+                if (m_resolveInit)
+                    std::fprintf(stderr, "[rhi] metal: %llu resolve allocation clears avoided in this interval\n",
+                                 static_cast<unsigned long long>(m_resolveClearsAvoided));
+                m_resolveClearsAvoided = 0;
                 m_uploadBytes = 0;
                 m_statStart = now;
             }
@@ -1437,7 +1483,9 @@ namespace rhi
             bool m_debug = false;
             bool m_stats = false;
             bool m_eagerClear = false;
+            bool m_resolveInit = false;
             uint64_t m_elidedClears = 0;
+            uint64_t m_resolveClearsAvoided = 0;
             bool m_msaaClampReported = false;
             bool m_syncReported = false; // the first frame's mode is logged, and every change after
             uint32_t m_width = 1, m_height = 1;
