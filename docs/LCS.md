@@ -58,6 +58,21 @@ At 240 samples the old insertion sequence relocates 28,680 existing elements. Th
 view moves zero to select that interval. The graph and its percentiles still cover up
 to 240 samples. This counts operations only, without timing an updated game build.
 
+### M2 launcher recording at 2× (2026-12-15)
+
+The local ARM64 ThinLTO stamp matches `4845b34`. The launcher log names both captures
+and reports M2 Metal, 4:3, 2×, independent timing at 60 FPS and VSync on. Using
+`tools/metal_report.py` on `build/perf_20261215_213637.csv --from 20` gives 3,612 game
+samples through 80.2012 s, 59.99 FPS, p99 16.699 ms, worst 25.039 ms and zero underruns.
+The whole recording includes a 5,596.083 ms first interval with zero draws and two
+underruns across the first seven seconds. Keep startup separate in comparisons.
+
+`perf_20261215_213757_history.csv` covers 74.8679–84.8512 s. Its first 321 rows match
+the recording's last 321 rows across all CSV columns. The 600 samples average 2,561
+draws and 60.00 FPS with p99 16.694 ms, worst 17.666 ms and zero underruns. Neither
+capture establishes effective MSAA, GPU duration, memory pressure or thermal state.
+There is no 3× comparison here. No guest addresses changed.
+
 ### Metal target initialization
 
 `PS2X_METAL_RESOLVE_INIT=1` skips the allocation clear on a fresh GS resolve texture when Metal can encode
