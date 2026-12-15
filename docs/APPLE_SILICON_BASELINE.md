@@ -1,0 +1,84 @@
+# M2 performance baseline
+
+15 December 2026 · Phase 0 · [Architecture and recommendations](APPLE_SILICON_AUDIT.md)
+
+**The clearest lead is internal resolution with multisampling.** The 1440p output test sustained its 60 cap over seconds 10–30 at original internal scale. The matched-resolution test averaged 15.1 game FPS. The main thread often spent much of a slow frame waiting or descheduled. The GPU execution time and the source of that wait are unresolved. These are configuration observations on the same executable. No optimization or before/after speedup is claimed.
+
+## Conditions
+
+The existing local v0.1.7 build and generated-input stamp both point to 271eb79. ARM64 Release, ThinLTO, Apple M2, Darwin 24.6.0, native Metal. Each run used the configured USA 1.01 disc, its own empty data directory, hidden offscreen rendering, no physical input, skipped logo movies, audio enabled, original 4:3 aspect and independent timing. No live save or user settings were changed. The scenarios cover the opening sequence, without input or a matched PCSX2 capture.
+
+The user reported laptop temperature spikes. Testing stopped. **Use saved data only on this laptop.** No temperatures, thermal state, clocks, power or fan telemetry were recorded. The effects of thermal throttling, shader cache state and run order cannot be separated. A hidden run can exercise the GPU heavily. It cannot measure actual display pacing.
+
+| Recording | Time limit | Cap | Output | Internal setting | MSAA | Additional diagnostics |
+|---|---:|---:|---|---|---|---|
+| base | 65 s | 60 | 1280×720 | 1× | off | upload accounting |
+| gsprof | 38 s | 120 | 1280×720 | 1× | off | GS thread sampling, worker and stream logs |
+| high | 72 s | 60 | 2560×1440 | 1× | 4× | worker, stream, host spikes over 20 ms |
+| native | 37 s | 60 | 2560×1440 | match 2560×1440 | 4× | same as high plus target dimensions |
+
+For provenance, the common settings were `VCS_TIMING=1`, `VCS_FPS` as listed, `VCS_KEEP_SETTINGS=1`, `VCS_DATA_DIR` per run, `PS2X_HIDDEN_WINDOW` as listed, `PS2X_PERF_LOG`, `PS2X_RHI_STATS=1`, `PS2X_HLE_STATS=1` and `PS2X_AUDIO_STATS=1`. The base used `PS2X_HW_UPSTATS=1`. The sampled run used `VCS_PROFILE=5` and `VCS_PROFILE_THREAD=GsStage`. The last three used `PS2X_RENDER_THREAD_LOG=1` and `VCS_STREAM_LOG=1`. Both 1440p runs used `PS2X_HW_OUTPUT=2560x1440`, `PS2X_HW_MSAA=4` and `PS2X_HOST_SPIKES=20`. Only native used `PS2X_HW_SCALE=0`, `PS2X_HW_FRAME=2560x1440` and `PS2X_HW_RT_LOG=1`. Output size alone does not set the internal resolution.
+
+## Common elapsed-time window
+
+One run per configuration, inclusive CSV timestamps 10–30 s. FPS equals 1,000 times the row count divided by summed frame milliseconds. Percentiles follow `tools/perf_report.py` (nearest index on the sorted samples, half up). Rows describe game frame marks, with a VBlank fallback during long gaps. The game clock can diverge under load. Equal wall time does not establish equal camera, gameplay or draw sequence.
+
+| Recording | Rows | FPS | p50 ms | p95 ms | p99 ms | Max ms | Audio underruns |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| base | 1,186 | 59.30 | 16.667 | 16.701 | 16.950 | 129.059 | 1 |
+| gsprof | 2,399 | 119.95 | 8.333 | 8.351 | 8.365 | 12.614 | 0 |
+| high | 1,200 | 60.00 | 16.667 | 16.693 | 16.726 | 17.225 | 0 |
+| native | 303 | 15.10 | 41.333 | 214.025 | 302.424 | 381.623 | 2 |
+
+Per game sample, means. Game is the residual after the runtime's timed phases. Render is game-thread submission **including waits**. The worker and GS run concurrently. Do not add their times to the game phases.
+
+| Recording | Game ms | Render ms | IOP ms | Wait ms | GS draws | Texture creates | Decode µs | GS VU1 count |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| base | 3.351 | 1.130 | 0.107 | 12.276 | 1,456 | 0.333 | 13.678 | 3.53 |
+| gsprof | 2.417 | 0.843 | 0.059 | 5.019 | 1,473 | 0.209 | 6.061 | 11.20 |
+| high | 3.325 | 12.782 | 0.118 | 0.442 | 1,462 | 0.332 | 17.064 | 7.54 |
+| native | 4.026 | 45.063 | 0.415 | 16.700 | 1,481 | 0.983 | 62.152 | 5.79 |
+
+### Including startup, outliers and the end of each saved CSV
+
+| Recording | Last complete timestamp | Rows | FPS | p99 ms | Max ms | Underruns |
+|---|---:|---:|---:|---:|---:|---:|
+| base | 61.310 | 2,972 | 48.48 | 34.766 | 1,063.455 | 2 |
+| gsprof | 30.559 | 3,432 | 112.31 | 16.351 | 473.749 | 1 |
+| high | 69.813 | 4,075 | 58.37 | 16.876 | 413.690 | 3 |
+| native | 35.401 | 624 | 17.63 | 297.682 | 971.719 | 5 |
+
+The runner stopped at its time limits (124). Buffered tail samples can be lost. No run establishes long-session stability. Logging and sampling overhead differ.
+
+- **Base failure.** Seconds 20–45 averaged 60 FPS, p99 16.773 ms. Near second 50 host presentation stopped advancing. At 56 and 61 seconds the summaries reported 0 host FPS and about 1.6 game FPS. Audio played zero frames in those intervals, hit 400 ms queued and dropped samples. Underrun counts alone miss this. The longer high run crossed 50 s with shorter event/tick spikes and later a 414 ms outlier, then recovered. No evidence identifies a deadlock, sleep, thermal mechanism or driver fault. Keep the failure open.
+- **Resolution and waits.** Early 3D windows showed roughly 18 Metal passes with one suspension in base, around 20 and six in high. The high run had about 690–700 ms/s of render-worker post waits in several intervals while holding 60 FPS. Native logged a 60.8 ms host spike with 1.9 ms thread CPU, 60.7 ms in frame handling. This supports backpressure or descheduling. The spike logger cannot distinguish frame semaphore, synchronization, scheduling or GPU execution. No basis for moving the bottleneck to simulation.
+- **Target extent.** All seven native target reports show FBP 0 at guest 640×1472, actual 2560×4731 and four samples. RGBA8 color payload is 2560 × 4731 × 4 bytes × 4 samples = 184.8 MiB. A full single-sample resolve would add 46.2 MiB if allocated. FBP 140 and 280 also appeared at 2560×1646. These are nominal sizes, excluding tiling, compression, spare textures, depth and other resources. They are neither measured RSS nor measured bandwidth.
+- **CPU.** A 7,660-sample GS interval in gsprof reported 51.3% condition-variable wait, 6.3% `UploadImage`, 4.0% `hashBytes`. These are sampled PCs including idle time. ThinLTO inlining limits attribution. A different interval showed 1.0% in `tiny_malloc_from_free_list`. A wait sample alone cannot establish lock contention.
+- **Texture traffic.** One base upload report recorded 1,464,269 whole transfers, 736,602 skipped. A nearby lazy-queue report showed 727,418 deferred and 722,534 made obsolete. Of 161,678 texture lookups, 161,628 hit. These independent log windows are approximate. Even skipped transfers currently pay the full hash. CSV `tex_uploads` counts texture creation records, not IMAGE transfers. Metal KB includes buffer updates. Over 3,200 GS draws per game frame appeared late in high, while the RHI logged roughly 3,900 draws per host frame. Extra passes, UI and different frame boundaries prevent a one-to-one comparison.
+- **Shaders and downloads from disc.** Last observed cumulative Metal library compilation totals were 268 / 93 / 583 / 873 ms in run order. These exclude lazy PSO construction. They do not establish that any individual hitch was shader compilation. One gsprof streaming report counted 129 reads, 13.4 MB, 403.8 ms reading. It measures service time across requests, without queue age or conversion latency.
+- **Unmeasured.** `gl_ms` is host wall time around `UploadFrame`. It is not GPU time. Worker/GS busy times are maintained internally but omitted from these CSVs. No per-asset latency distribution, GPU timestamps, process memory series, PCSX2 reference, Xcode Instruments trace, Metal HUD or frame capture was collected. Only Command Line Tools were found, with no `xctrace`. No cross-platform, multi-generation, save or mission validation was performed.
+
+## Offline review
+
+Raw files stay in ignored `build/phase0/<recording>.csv` and `build/run/phase0-<recording>.log`. The tables above survive build directory cleanup. The existing report reads a single CSV without launching the game.
+
+```sh
+python3 tools/perf_report.py build/phase0/base.csv --from 10 --to 30
+```
+
+## Regression design for a separate test host
+
+Use matching executable hashes, disc revision, a hash of an isolated card copy, game clock, mission flags, input by simulation tick, player pose/velocity, camera transform/FOV, time and weather. Record traffic count and random state when available. Reject mismatches, including a failed load, before comparing performance. Begin at original timing and 4:3. Use the same inputs on PCSX2 with enhancements disabled. Compare aligned lossless images, HUD and alpha masks, collisions, trajectory, animation events, mission transitions and audio onset/queue drift. Compare logical ticks rather than wall-clock timing between hosts. Separate visual enhancements from compatibility baselines. Never apply VCS script opcodes or save paths to LCS.
+
+| Scenario | Controlled fixture to prepare | Primary signal |
+|---|---|---|
+| Ocean | Saint Mark's fixed road point from `tools/trailer.py`, noon, clear weather, verified water-facing camera | Low-density draw count and idle time |
+| Downtown | Same card and time, fixed dense street view and recorded pose | Native vs fallback packets, render and GS time |
+| Traffic | Fixed intersection, same traffic seed, pre-roll and vehicle counts | Repeated meshes and collision trajectories |
+| Fire and particles | Same timed effects sequence, aligned ignition tick and camera | Alpha order, particle lifetime, peak p99 |
+| Rain at night | Red Light District at 23:00 with fixed rain and stationary camera | Trails, reflection, transparency and audio |
+| Fast driving | Fixed vehicle and start, identical tick-indexed steering and throttle | Stream request-to-visible delay, speed and collisions |
+| High resolution | Replay the same scene, varying only internal scale then only MSAA | GPU timing, attachment sizes, resolves and thermal state |
+| Extended session | Repeat one recorded route and safehouse save/load cycle from disposable copies | RSS and allocation plateau, radio drift and mission continuity |
+
+These are planned controls. The existing `tools/lcs_particle_audit.py` and `tools/trailer.py` have useful LCS command examples. The VCS `regress.py`, `bench.py` and `cruise.py` are unsuitable unmodified. No automated PCSX2 parity result is available.

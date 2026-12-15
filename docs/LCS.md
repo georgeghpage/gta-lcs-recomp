@@ -9,6 +9,14 @@ An independent project since (docs/DECISIONS.md): the game is `lcs.exe` / `lcs.i
 VCS port's documentation is in `docs/vcs-reference/`, kept as the map of what to look for: the same kinds of functions,
 data and fixes are expected in LCS at other addresses.
 
+## Apple Silicon audit (2026-12-15)
+
+The [v0.1.7 pipeline and priorities](APPLE_SILICON_AUDIT.md) and [M2 offscreen recordings](APPLE_SILICON_BASELINE.md)
+distinguish Metal target size from output size. With 2560×1440 internal rendering and 4× MSAA,
+`PS2X_HW_RT_LOG` reported FBP 0 at 640×1472 guest pixels and 2560×4731 texels in seven samples.
+Check `rtFor`, `growRt` and the last reader of those rows before attempting to discard them. The
+logs also show an unresolved loss of host frames in a separate 1× run. No guest addresses changed.
+
 ## The disc
 
 - `SYSTEM.CNF`: `BOOT2 = cdrom0:\SLUS_214.23;1`, `VER = 1.01`, NTSC. The executable is 2,994,708 bytes, SHA-1
