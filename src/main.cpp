@@ -819,7 +819,7 @@ namespace
         s.page = "Advanced";
         s.section = "Diagnostics";
         s.label = "Performance overlay";
-        s.help = "Frame times and counters in the corner (F3 toggles it too; F4 records a CSV).";
+        s.help = "F3 toggles frame times and counters. F4 records a CSV. Shift+F4 saves the last 600 frames.";
         s.type = Type::Toggle;
         s.env = "VCS_PERF_OVERLAY";
         s.onChange = [](int v) { ps2perf::setOverlay(v != 0); };

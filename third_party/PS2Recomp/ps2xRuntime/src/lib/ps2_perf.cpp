@@ -89,26 +89,45 @@ namespace ps2perf
         bool g_overlay = false;
         uint64_t g_lastHostNs = 0;
 
-        void openCsv(const std::string &name)
+        FILE *createCsv(const std::string &name, const char *mode)
         {
-            g_csv = std::fopen(name.c_str(), "w");
-            if (!g_csv)
+            FILE *file = std::fopen(name.c_str(), mode);
+            if (!file)
             {
                 std::fprintf(stderr, "[perf] cannot write %s\n", name.c_str());
-                return;
+                return nullptr;
             }
-            g_csvName = name;
-            std::fprintf(g_csv, "t_s,frame_ms,vblanks");
+            std::fprintf(file, "t_s,frame_ms,vblanks");
             for (const char *p : kPhaseNames)
-                std::fprintf(g_csv, ",%s_ms", p);
+                std::fprintf(file, ",%s_ms", p);
             for (const char *c : kCounterNames)
-                std::fprintf(g_csv, ",%s", c);
+                std::fprintf(file, ",%s", c);
             // [gta-recomp] Keep existing columns in place.
-            std::fprintf(g_csv, ",host_fps,host_ms,gl_ms,audio_ms,underruns,host_max_ms,worker_ms,gs_ms,worker_gs_wait_ms,frame_queue_ms\n");
+            std::fprintf(file, ",host_fps,host_ms,gl_ms,audio_ms,underruns,host_max_ms,worker_ms,gs_ms,worker_gs_wait_ms,frame_queue_ms\n");
+            return file;
+        }
+
+        void writeCsvRow(FILE *file, const Sample &s)
+        {
+            std::fprintf(file, "%.4f,%.3f,%u", s.t, s.frameMs, s.vblanks);
+            for (float p : s.phaseMs)
+                std::fprintf(file, ",%.3f", p);
+            for (uint32_t c : s.counters)
+                std::fprintf(file, ",%u", c);
+            std::fprintf(file, ",%.1f,%.3f,%.3f,%.1f,%u,%.3f,%.3f,%.3f,%.3f,%.3f\n", s.hostFps, s.hostMs, s.glMs, s.audioMs,
+                         s.underruns, s.hostMaxMs, s.workerMs, s.gsMs, s.workerGsWaitMs, s.frameQueueMs);
+        }
+
+        void openCsv(const std::string &name)
+        {
+            g_csv = createCsv(name, "w");
+            if (!g_csv)
+                return;
+            g_csvName = name;
             std::fprintf(stderr, "[perf] recording to %s\n", name.c_str());
         }
 
-        std::string timestampedName()
+        std::string timestampedName(bool history = false)
         {
             const std::time_t now = std::time(nullptr);
             std::tm tm{};
@@ -118,8 +137,30 @@ namespace ps2perf
             localtime_r(&now, &tm);
 #endif
             char buf[64];
-            std::strftime(buf, sizeof(buf), "perf_%Y%m%d_%H%M%S.csv", &tm);
+            std::strftime(buf, sizeof(buf), history ? "perf_%Y%m%d_%H%M%S_history.csv" : "perf_%Y%m%d_%H%M%S.csv", &tm);
             return buf;
+        }
+
+        // [gta-recomp] Shift+F4 saves the existing ring independently of F4.
+        // The main thread owns this copy. Never hold g_mutex during the export.
+        bool saveHistory(std::span<const Sample> history)
+        {
+            if (history.empty())
+                return false;
+            const auto name = timestampedName(true);
+            FILE *file = createCsv(name, "wx");
+            if (!file)
+                return false;
+            for (const Sample &s : history)
+                writeCsvRow(file, s);
+            const bool failed = std::ferror(file) != 0;
+            if (std::fclose(file) != 0 || failed)
+            {
+                std::fprintf(stderr, "[perf] incomplete history file %s\n", name.c_str());
+                return false;
+            }
+            std::fprintf(stderr, "[perf] saved %zu recent samples to %s\n", history.size(), name.c_str());
+            return true;
         }
 
         // Last `n` samples, oldest first. Caller holds g_mutex.
@@ -308,13 +349,7 @@ namespace ps2perf
             }
             if (!g_csv)
                 return;
-            std::fprintf(g_csv, "%.4f,%.3f,%u", s.t, s.frameMs, s.vblanks);
-            for (float p : s.phaseMs)
-                std::fprintf(g_csv, ",%.3f", p);
-            for (uint32_t c : s.counters)
-                std::fprintf(g_csv, ",%u", c);
-            std::fprintf(g_csv, ",%.1f,%.3f,%.3f,%.1f,%u,%.3f,%.3f,%.3f,%.3f,%.3f\n", s.hostFps, s.hostMs, s.glMs, s.audioMs,
-                         s.underruns, s.hostMaxMs, s.workerMs, s.gsMs, s.workerGsWaitMs, s.frameQueueMs);
+            writeCsvRow(g_csv, s);
             if (g_csvWindow == 0)
                 g_csvWindowStart = s.t - s.frameMs / 1000.0;
             ++g_csvWindow;
@@ -452,7 +487,8 @@ namespace ps2perf
             lines.push_back({fmt("AUDIO %3.0f ms queued   %llu underruns (last %zu frames)", now.audioMs, static_cast<unsigned long long>(win.underruns),
                                  samples.size()),
                              now.audioMs < 20.0 ? rgba(245, 100, 90, 255) : white});
-            lines.push_back({recording ? fmt("REC %s   [F4] stop   [F3] hide", csvName.c_str()) : std::string("[F4] record CSV   [F3] hide"),
+            lines.push_back({recording ? fmt("REC %s   [F4] stop   [F3] hide", csvName.c_str())
+                                       : std::string("[F4] record CSV   [Shift+F4] save history   [F3] hide"),
                              recording ? rgba(245, 90, 90, 255) : dim});
 
             // scale: 0-67 ms, or 133 / 267 ms when the frames do not fit
@@ -670,9 +706,14 @@ namespace ps2perf
         bool recording;
         std::string csvName;
         std::vector<Sample> samples;
+        const bool toggle = handleKeys && ps2control::keyPressed(platform::KEY_F4);
+        const bool snapshot = toggle && (ps2control::keyDown(platform::KEY_LEFT_SHIFT) || ps2control::keyDown(platform::KEY_RIGHT_SHIFT));
+        std::vector<Sample> history;
         {
             std::lock_guard<std::mutex> lock(g_mutex);
-            if (handleKeys && ps2control::keyPressed(platform::KEY_F4))
+            if (snapshot)
+                history = recent(kHistory);
+            else if (toggle)
             {
                 g_logFromEnv = true; // a manual toggle wins over PS2X_PERF_LOG
                 if (g_csv)
@@ -693,6 +734,25 @@ namespace ps2perf
         }
         else if (recording)
             text("REC", 10, 10, std::max(10, screenHeight() / 46), rgba(245, 90, 90, 255));
+
+        static uint64_t noticeUntil = 0;
+        static bool saved = false;
+        if (snapshot)
+        {
+            saved = saveHistory(history);
+            noticeUntil = nowNs() + 2000000000ull;
+        }
+        if (noticeUntil)
+        {
+            if (nowNs() >= noticeUntil)
+                noticeUntil = 0;
+            else
+            {
+                const int size = std::max(10, screenHeight() / 46);
+                text(saved ? "Frame history saved" : "Could not save frame history", 10, screenHeight() - size - 12,
+                     size, saved ? rgba(130, 255, 150, 255) : rgba(245, 90, 90, 255));
+            }
+        }
     }
 
     namespace

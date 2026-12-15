@@ -5,6 +5,7 @@
 // the audio buffer state. In game:
 //   F3  toggle the overlay (numbers + frame-time graph)
 //   F4  start / stop recording samples to perf_<date>_<time>.csv in the working directory
+//   Shift+F4  save the last 600 samples to a separate history CSV without toggling F4
 // PS2X_PERF_LOG=<file.csv> records from boot (plus a "[perf]" summary line on stderr every 5 s) - for scripted runs;
 // tools/perf_report.py summarises a recording.
 #pragma once

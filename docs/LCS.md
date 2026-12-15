@@ -21,7 +21,16 @@ logs also show an unresolved loss of host frames in a separate 1× run. No guest
 
 The launcher runs the game in its build directory (`launcher/model/tasks.cpp`). F3 displays the
 overlay. F4 starts or stops `perf_YYYYMMDD_HHMMSS.csv` in that directory, and the log contains
-`[perf] recording to` when it starts. On keyboards with media keys use Fn+F4. The HUD's SUBMIT
+`[perf] recording to` when it starts. On keyboards with media keys use Fn+F4.
+
+Shift+F4 saves the preceding 600 samples (about ten seconds at 60 FPS, fewer
+samples near startup) to `perf_YYYYMMDD_HHMMSS_history.csv`. It works with the
+overlay hidden and leaves any F4 recording running. Use it just after a hitch or
+on entering the pause menu. The history is already in memory. The host writes a
+copy after releasing the history lock, so the export itself falls outside the
+saved interval. A second snapshot in the same second cannot overwrite the first.
+
+The HUD's SUBMIT
 is host time around `UploadFrame`. The appended `worker_ms` and `gs_ms` count elapsed
 time including waits. They can overlap the EE phases and one another. `worker_gs_wait_ms`
 includes the worker's GS ring, frame limit and drain waits. `frame_queue_ms` measures
