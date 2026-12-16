@@ -82,7 +82,7 @@ starts with the last 381 rows of that recording. Its p99 is 17.618 ms. The playe
 high temperatures. The launcher log contains no Metal summary or GPU trace, so the drawable
 dimensions, thermal state and power are unavailable in this capture.
 
-On macOS, the launcher's **Game → Display → Output resolution** caps the Metal drawable in
+On macOS, the launcher's **Game → Display → Screen → Output resolution** caps the Metal drawable in
 both window modes. The choices are Desktop, 1920×1080, 1600×900, 1280×720 and 960×540.
 Desktop is the default. Lower caps preserve the window's aspect ratio and apply on the next launch.
 Fixed internal scales such as 2× still set the GS targets. **Match window** uses the capped
@@ -107,6 +107,49 @@ require identical physical extents. Keep the original copy extents and history s
 edge coverage is verified. The existing target and RHI stats now include effect copy payloads and
 upload-ring sizes to measure before reducing either. The game limiter and SDL host pacing still
 use their existing deadlines and precise delays pending CPU and deadline measurements.
+
+### M2 Low Power Mode review · 15 December 2026
+
+The player reported Low Power Mode for `432ffef`. The paired launcher log confirms 2×, 4:3,
+VSync and a final 60 FPS cap. The launcher reads the game's exported settings. In the 22:33
+schema, **Game → Display → Screen → Output resolution** follows **Window mode**. Desktop
+is selected by default. The saved INI has no output cap. The actual drawable size is unknown.
+
+The 22:33 ARM64 game build contains the selector. A newly opened launcher reads that schema
+from disk. An already running launcher could keep an older schema if a rebuild refreshed the
+disk cache, or keep the previous folder's schema if the new folder had a fresh cache.
+The launcher source now reloads the selected build's fresh schema when opening **Game**
+and reports export failures. The launcher self-test covers replacing a schema, switching
+build folders and reading a saved output cap. The existing local app can read the current
+schema on a fresh launch. The refresh fix takes effect after a launcher rebuild.
+
+Using `tools/metal_report.py --from 20 --to 119.4` on each recording gives the same elapsed
+window. Builds and scenes differ. The earlier power mode, thermal state and GPU times are unknown.
+
+| Recording | Samples | FPS | p99 ms | Worst ms | Underruns |
+|---|---:|---:|---:|---:|---:|
+| `perf_20261215_221215.csv` | 5,964 | 60.00 | 16.781 | 21.559 | 0 |
+| `perf_20261215_223329.csv` | 3,323 | 33.44 | 58.231 | 71.770 | 1 |
+
+Across the full second recording from 20 s, 247 of 3,865 intervals exceeded 50 ms. The first
+543 history rows overlap it. To check streaming as a cause, filter both CSVs to 30 ≤ t_s < 119.4,
+2,000–2,599 draws, zero texture uploads and positive host_ms. Median gl_ms rose from 1.714
+to 26.232 ms (358 and 743 rows), game_ms from 4.038 to 8.395 ms. Host and game measurements
+overlap. UploadFrame includes GS command execution and waits. Compare its thread CPU time
+(`PS2X_HOST_SPIKES=20`) with elapsed time and a separate Metal trace before tuning the driver path.
+
+* With high thread CPU, measure repeated bindings with `PS2X_METAL_BIND_STATS=1`. The GS
+  submit lambda rebinds constants even when updateConstants skips a write. Metal reissues
+  cull-none on every pipeline change. Preserve encoder resets and dynamic offsets.
+* With high GPU time, compare 2× and 1× at fixed output. Count history bytes with
+  `PS2X_HW_TARGET_TRACE=1`. After the first two log summaries only 37 of 3,541 blends
+  sampled older history. At 60 FPS older pictures preserve the intended trail age.
+* For unified memory, measure the transient vertex bytes copied into the CPU shadow then
+  the shared ring in MetalDevice::updateBuffer and placeBuffer. Only streams proven fully
+  rewritten before every reuse qualify for direct ring writes. resolveBuffer restores persistent
+  data from the shadow across frames.
+* Low-priority cleanup in gs_hw.cpp is the unconditional lastFrameInfo string and lock per
+  batch. Its two readers serve black-frame dumps and burst captures. Preserve both diagnostics.
 
 ### Metal target initialization
 

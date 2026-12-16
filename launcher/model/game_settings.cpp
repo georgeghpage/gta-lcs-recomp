@@ -37,25 +37,34 @@ namespace launcher
 
     void GameSettings::refresh(const fs::path &build)
     {
+        if (m_process && m_build == build)
+            return;
+        m_process.reset();
         m_build = build;
         m_ini = build / "lcs.ini";
         m_cache = build / "settings_schema.json";
-        reloadValues();
-        if (m_process)
-            return;
+        m_schema = Json();
+        m_values.clear();
+        m_keyNames.clear();
+        m_error.clear();
         const fs::path exe = build / os::kGameExe;
         std::error_code ec;
         if (!fs::is_regular_file(exe, ec))
         {
-            m_schema = Json();
             m_error = "not built";
             return;
         }
-        const bool fresh = fs::is_regular_file(m_cache, ec) && fs::last_write_time(m_cache, ec) >= fs::last_write_time(exe, ec);
-        if (fresh && !ready())
-            loadSchema();
-        if (fresh && ready())
-            return;
+        const auto exeTime = fs::last_write_time(exe, ec);
+        if (!ec && fs::is_regular_file(m_cache, ec))
+        {
+            const auto cacheTime = fs::last_write_time(m_cache, ec);
+            if (!ec && cacheTime >= exeTime)
+            {
+                loadSchema();
+                if (ready())
+                    return;
+            }
+        }
         // lcs.exe describes its settings and ends (no window, nothing loaded)
         Process::Options options;
         options.cwd = build;
@@ -78,8 +87,9 @@ namespace launcher
         const int code = m_process->exitCode();
         m_process.reset();
         if (code != 0)
-            m_error = "lcs.exe --settings-json: exit code " + std::to_string(code);
-        loadSchema();
+            m_error = std::string(os::kGameExe) + " --settings-json: exit code " + std::to_string(code);
+        else
+            loadSchema();
     }
 
     void GameSettings::loadSchema()

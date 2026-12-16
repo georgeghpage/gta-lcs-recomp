@@ -31,6 +31,7 @@
 // uses no CPU or GPU.
 #include "core/png.h"
 #include "model/disc_check.h"
+#include "model/os.h"
 #include "model/system.h"
 #include "model/tasks.h"
 #include "platform/platform.h"
@@ -42,8 +43,10 @@
 #include "ui/ui.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -52,6 +55,46 @@ using namespace launcher;
 
 namespace
 {
+    bool checkSettingsRefresh()
+    {
+        std::error_code ec;
+        const fs::path temp = fs::temp_directory_path(ec);
+        if (ec)
+            return false;
+        const auto id = std::chrono::steady_clock::now().time_since_epoch().count();
+        const fs::path build = temp / ("lcs-settings-" + std::to_string(id));
+        if (!fs::create_directory(build, ec))
+            return false;
+        const fs::path other = build / "other";
+
+        const char *oldSchema = R"({"settings":[{"key":"display.window","type":"toggle"}]})";
+        const char *newSchema = R"({"settings":[{"key":"display.output_resolution","type":"choice","choices":[{"value":0},{"value":720}]}]})";
+        const char *resolution = "display.output_resolution";
+        auto write = [](const fs::path &path, const char *data) {
+            std::ofstream out(path);
+            out << data;
+            out.close();
+            return bool(out);
+        };
+        GameSettings settings;
+        bool ok = fs::create_directory(other, ec) && write(build / os::kGameExe, "") &&
+                  write(other / os::kGameExe, "") && write(build / "settings_schema.json", oldSchema) &&
+                  write(other / "settings_schema.json", oldSchema);
+        if (ok)
+        {
+            settings.refresh(build);
+            ok = settings.find("display.window") && write(build / "settings_schema.json", newSchema);
+            settings.refresh(build);
+            ok = ok && settings.find(resolution) && settings.set(resolution, 720);
+            settings.refresh(other);
+            ok = ok && settings.find("display.window") && !settings.find(resolution);
+            settings.refresh(build);
+            ok = ok && settings.find(resolution) && settings.value(resolution) == 720;
+        }
+        fs::remove_all(build, ec);
+        return ok;
+    }
+
     std::string argValue(const std::vector<std::string> &args, const char *name)
     {
         for (size_t i = 0; i + 1 < args.size(); ++i)
@@ -171,6 +214,7 @@ namespace
             check(!missing.ok && missing.code == "not_found", "disc check refuses a missing file");
             const DiscResult text = checkDisc(app.root / "README.md");
             check(!text.ok && text.code == "not_iso", "disc check refuses a text file: " + text.message);
+            check(checkSettingsRefresh(), "game settings follow a replaced schema and a changed build folder");
             // the renderer and the fonts, offscreen (a GPU, or WARP without one)
             std::string renderError;
             const bool rendered = render::rendererInit(nullptr, 64, 64, renderError) && render::fontsInit(renderError);
