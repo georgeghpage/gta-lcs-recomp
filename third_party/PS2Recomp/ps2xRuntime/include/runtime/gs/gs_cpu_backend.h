@@ -39,6 +39,7 @@ public:
     // [gta-recomp] The same from texels already fetched (raw values as a VRAM read returns them, width x height, row by
     // row) - docs/FULLY_NATIVE.md step 3c: a texture decoded from the upload that wrote it
     void DecodeTextureFromTexels(const GSDrawState &state, const std::vector<uint32_t> &texels, std::vector<uint32_t> &out);
+    bool SnapshotTexturePalette(const GSDrawState &state, uint32_t (&table)[256]); // [gta-recomp] immutable job input
     uint64_t ClutHash(const GSTex0Reg &tex0) const;
     // [gta-recomp] A CLUT load (TEX0.CLD rules as LoadClut) whose source pixels come from a linear rectangle - the data of
     // the upload that wrote them (rect: rectW x rectH pixels of 2 or 4 bytes from the CLUT buffer's origin) - instead of

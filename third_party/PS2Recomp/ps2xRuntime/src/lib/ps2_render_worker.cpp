@@ -88,6 +88,19 @@ namespace ps2_render_worker
             return on;
         }
 
+        // [gta-recomp] Independently measure spin budgets while retaining all wait predicates.
+        int spinBudget(const char *name, int normal)
+        {
+            if (const char *value = std::getenv(name))
+            {
+                char *end = nullptr;
+                const long count = std::strtol(value, &end, 10);
+                if (end != value && !*end && count >= 0 && count <= normal)
+                    return static_cast<int>(count);
+            }
+            return normal;
+        }
+
         // ---- [gta-recomp] the GS stage (see the header) ----
         // One producer (the worker), one consumer (the GS stage): records of a 64-byte header and a payload padded to 64
         // bytes in a ring; a record that would wrap is preceded by a skip record to the ring's end.
@@ -157,6 +170,7 @@ namespace ps2_render_worker
             t_onGsStage = true;
             GsStage &g = gsState();
             const bool logSpins = renderThreadLog(); // [gta-recomp]
+            const int spins = spinBudget("PS2X_GS_CONSUMER_SPINS", 4000);
             uint64_t busySince = 0;
             for (;;)
             {
@@ -171,7 +185,7 @@ namespace ps2_render_worker
                     if (g.drainWaiters.load(std::memory_order_seq_cst))
                         gsNotify(g, g.doneCv);
                     bool more = false;
-                    for (int i = 0; i < 4000 && !more; ++i) // the next command is usually microseconds away
+                    for (int i = 0; i < spins && !more; ++i) // the next command is usually microseconds away
                     {
                         ps2x::cpuRelax();
                         more = g.tail.load(std::memory_order_acquire) != head;
@@ -254,7 +268,8 @@ namespace ps2_render_worker
             const bool logSpins = renderThreadLog(); // [gta-recomp]
             // [gta-recomp] Time only contended reservations and frame bounds.
             const uint64_t start = nowNs();
-            for (int i = 0; i < 2000; ++i)
+            static const int spins = spinBudget("PS2X_GS_PRODUCER_SPINS", 2000);
+            for (int i = 0; i < spins; ++i)
             {
                 ps2x::cpuRelax();
                 if (ready())
@@ -554,7 +569,8 @@ namespace ps2_render_worker
                     ps2perf::addWorkerGsWait(elapsed);
             }
         } account{g, start};
-        for (int i = 0; i < 4000; ++i)
+        static const int spins = spinBudget("PS2X_GS_DRAIN_SPINS", 4000);
+        for (int i = 0; i < spins; ++i)
         {
             if (done())
             {

@@ -448,6 +448,16 @@ void EeScheduler::syncToRealTime(uint64_t maxCycles) noexcept
     }
 }
 
+// [gta-recomp] Only the EE executor uses this after parking at the game limiter.
+void EeScheduler::deferHostDeadlines(std::chrono::nanoseconds elapsed)
+{
+    std::lock_guard lock(m_eventMutex);
+    for (auto &event : m_deadlines)
+        event.hostDeadline += elapsed;
+    if (m_lastVBlankHost != std::chrono::steady_clock::time_point{})
+        m_lastVBlankHost += elapsed;
+}
+
 bool EeScheduler::isExecutingGuest() const noexcept
 {
     return m_guestExecuting.load(std::memory_order_acquire);

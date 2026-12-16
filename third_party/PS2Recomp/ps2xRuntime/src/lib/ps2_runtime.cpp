@@ -19,6 +19,7 @@
 #include "ps2_host_backend.h"
 #include "render/presenter.h"
 #include "rhi/metal/host_trace.h" // [gta-recomp] opt-in Metal stage diagnostics
+#include "rhi/metal/thermal_policy.h" // [gta-recomp] exclude deliberate pauses from IOP catch-up
 #include "rhi/rhi.h" // [gta-recomp] backendName
 #include "ps2_iop_host.h"
 #include "ps2x/iop/iop_subsystem.h"
@@ -1058,9 +1059,10 @@ void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
         static constexpr uint64_t kEeHz = 294912000u;
         static constexpr uint64_t kMaxExtra = kEeHz / 20u; // 50 ms per batch
         static constexpr uint64_t kMaxLag = kEeHz;         // 1 s
-        static Clock::time_point origin = ps2x::hostNow();
+        static Clock::time_point origin = ps2x::hostNow() - rhi::metalThermal::guestPauseTime;
         static uint64_t given = 0u; // EE-cycle equivalents handed to the IOP since `origin`
-        const auto hostNs = std::chrono::duration_cast<std::chrono::nanoseconds>(ps2x::hostNow() - origin).count();
+        const auto hostNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            ps2x::hostNow() - origin - rhi::metalThermal::guestPauseTime).count();
         const uint64_t hostCycles = static_cast<uint64_t>(static_cast<double>(hostNs) * (kEeHz / 1e9));
         // [gta-recomp] Nor ahead of it by more than a few milliseconds (PS2X_IOP_LEAD_MS, 30), measured on the emulated
         // IOP's own clock: besides the cycles handed over here, its RPC handlers and call-context waits run IOP time
@@ -3368,7 +3370,7 @@ int PS2Runtime::run() // [gta-recomp] return a nonzero status on a fatal rendere
         const bool spikeLead = platform::frameLeadRan();
         if (rhi::metalTrace::enabled) // [gta-recomp] same monotonic origin as the game CSV on macOS
             rhi::metalTrace::begin(ps2perf::recordingEpochNs());
-        else if (rhi::metalTrace::summaryEnabled) // [gta-recomp] share the clock without starting the frame trace
+        else if (rhi::metalTrace::summaryEnabled || rhi::metalTrace::thermalEnabled) // [gta-recomp] share the clock without frame traces
             rhi::metalTrace::gameEpochNs = ps2perf::recordingEpochNs();
         platform::pumpEvents(); // [gta-recomp]
         // [gta-recomp] host-paced game frames start on fresh input (ps2_present.h): here, unless the frame lead started
@@ -3401,6 +3403,7 @@ int PS2Runtime::run() // [gta-recomp] return a nonzero status on a fatal rendere
         { // [gta-recomp] a movie playing (ps2_present.h): its picture instead of the game's
             static present::Picture moviePicture;
             static uint64_t movieSequence = 0;
+            static uint64_t movieContent = 0; // [gta-recomp] Metal presentation trace
             std::lock_guard<std::mutex> lock(g_movieFrame.mutex);
             if (g_movieFrame.active && g_movieFrame.width > 0)
             {
@@ -3410,7 +3413,11 @@ int PS2Runtime::run() // [gta-recomp] return a nonzero status on a fatal rendere
                 {
                     present::updatePicture(moviePicture, g_movieFrame.rgba.data());
                     movieSequence = g_movieFrame.sequence;
+                    if (rhi::metalTrace::enabled)
+                        movieContent = ++rhi::metalTrace::contentSerial;
                 }
+                if (rhi::metalTrace::enabled)
+                    rhi::metalTrace::content = movieContent;
                 shownTex = moviePicture;
                 presentWidth = static_cast<uint32_t>(g_movieFrame.width);
                 presentHeight = static_cast<uint32_t>(g_movieFrame.height);

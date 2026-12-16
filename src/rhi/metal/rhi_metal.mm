@@ -19,7 +19,9 @@
 // - Objects freed while the GPU may still use them stay alive: command buffers retain what they use. Freed objects
 //   unbind themselves.
 #include "rhi/rhi.h"
+#include "rhi/metal/encoder_binding.h"
 #include "rhi/metal/host_trace.h"
+#include "rhi/metal/thermal_policy.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -156,6 +158,18 @@ namespace rhi
 
         NSString *nsString(const char *s) { return s ? [NSString stringWithUTF8String:s] : nil; }
 
+        const char *thermalName(NSProcessInfoThermalState state)
+        {
+            switch (state)
+            {
+            case NSProcessInfoThermalStateNominal: return "nominal";
+            case NSProcessInfoThermalStateFair: return "fair";
+            case NSProcessInfoThermalStateSerious: return "serious";
+            case NSProcessInfoThermalStateCritical: return "critical";
+            }
+            return "unknown";
+        }
+
         class MetalDevice;
 
         class MtlTexture final : public Texture
@@ -179,6 +193,7 @@ namespace rhi
             id<MTLBuffer> placed = nil;      // ... where the current contents are this frame
             size_t placedOffset = 0;
             uint64_t placedFrame = ~0ull;
+            bool frameStream = false;
         };
 
         class MtlSampler final : public Sampler
@@ -232,6 +247,33 @@ namespace rhi
             unsigned buffers = 0, dropped = 0, readbacks = 0, resolves = 0, resolveCopies = 0, suspensions = 0;
             unsigned resolveClearsAvoided = 0;
             unsigned sampleMask = 0; // effective counts (Metal sample counts are powers of two)
+            const char *semaphoreFrom = "none";
+            const char *presentation = "not_requested";
+        };
+
+        struct TracePresentations
+        {
+            struct Slot
+            {
+                uint64_t serial = 0;
+                double time = 0;
+                std::atomic<bool> ready{false};
+            };
+            std::array<Slot, 64> slots;
+            size_t next = 0;
+
+            void drain()
+            {
+                for (auto &slot : slots)
+                {
+                    if (!slot.ready.load(std::memory_order_acquire))
+                        continue;
+                    std::fprintf(stderr, "[metal-trace] presented frame=%llu time=%.9f\n",
+                                 static_cast<unsigned long long>(slot.serial), slot.time);
+                    slot.serial = 0;
+                    slot.ready.store(false, std::memory_order_relaxed);
+                }
+            }
         };
 
         struct TraceCompletions
@@ -269,33 +311,11 @@ namespace rhi
 
         struct BindingCount
         {
-            uint64_t requested = 0, identical = 0;
-        };
-
-        template <typename T>
-        struct ObservedBinding
-        {
-            T last{};
-            bool valid = false;
-
-            void record(const T &value, BindingCount &count)
-            {
-                ++count.requested;
-                count.identical += valid && last == value;
-                last = value;
-                valid = true;
-            }
+            uint64_t requested = 0, identical = 0, skipped = 0;
         };
 
         struct BindingTrace
         {
-            struct PipelineState
-            {
-                id<MTLRenderPipelineState> pipeline = nil;
-                id<MTLDepthStencilState> depth = nil;
-                MTLDepthClipMode clip = MTLDepthClipModeClip;
-                bool operator==(const PipelineState &) const = default;
-            };
             struct BufferSlice
             {
                 id<MTLBuffer> buffer = nil;
@@ -304,14 +324,46 @@ namespace rhi
             };
             struct EncoderState
             {
-                ObservedBinding<PipelineState> pipeline;
-                ObservedBinding<BufferSlice> vertex;
-                std::array<ObservedBinding<BufferSlice>, kUniformSlots> constants;
-                std::array<ObservedBinding<id<MTLTexture>>, kTextureSlots> textures;
-                std::array<ObservedBinding<id<MTLSamplerState>>, kTextureSlots> samplers;
+                metal::EncoderBinding<id<MTLRenderPipelineState>> pipeline;
+                metal::EncoderBinding<id<MTLDepthStencilState>> depth;
+                metal::EncoderBinding<MTLDepthClipMode> clip;
+                metal::EncoderBinding<MTLCullMode> cull;
+                metal::EncoderBinding<BufferSlice> vertex;
+                metal::EncoderBinding<std::array<NSUInteger, 4>> scissor;
+                std::array<metal::EncoderBinding<BufferSlice>, kUniformSlots> constants;
+                std::array<metal::EncoderBinding<id<MTLTexture>>, kTextureSlots> textures;
+                std::array<metal::EncoderBinding<id<MTLSamplerState>>, kTextureSlots> samplers;
             } encoder;
-            BindingCount pipeline, vertex, constants, textures, samplers;
+            bool suppress = false, stats = false;
+            BindingCount pipeline, vertex, constants, textures, samplers, scissor;
+            uint64_t cpuNs = 0;
             std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+
+            template <typename T>
+            bool needsBind(metal::EncoderBinding<T> &binding, const T &value, BindingCount &count, unsigned calls = 1)
+            {
+                const bool same = !binding.replace(value);
+                const bool skip = same && suppress;
+                if (stats)
+                {
+                    count.requested += calls;
+                    count.identical += same ? calls : 0;
+                    count.skipped += skip ? calls : 0;
+                }
+                return !skip;
+            }
+
+            struct CpuTimer
+            {
+                static uint64_t now() { return clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID); }
+                BindingTrace *trace;
+                uint64_t start = trace ? now() : 0;
+                ~CpuTimer()
+                {
+                    if (trace)
+                        trace->cpuNs += now() - start;
+                }
+            };
 
             void report()
             {
@@ -320,11 +372,15 @@ namespace rhi
                     return;
                 const auto n = [](uint64_t value) { return static_cast<unsigned long long>(value); };
                 std::fprintf(stderr, "[metal-bindings] pipeline=%llu/%llu vertex=%llu/%llu constants=%llu/%llu "
-                                     "textures=%llu/%llu samplers=%llu/%llu (identical/requested)\n",
+                                     "textures=%llu/%llu samplers=%llu/%llu scissor=%llu/%llu "
+                                     "skipped=%llu cpu_ns=%llu (identical/requested)\n",
                              n(pipeline.identical), n(pipeline.requested), n(vertex.identical), n(vertex.requested),
                              n(constants.identical), n(constants.requested), n(textures.identical), n(textures.requested),
-                             n(samplers.identical), n(samplers.requested));
-                pipeline = vertex = constants = textures = samplers = {};
+                             n(samplers.identical), n(samplers.requested), n(scissor.identical), n(scissor.requested),
+                             n(pipeline.skipped + vertex.skipped + constants.skipped + textures.skipped + samplers.skipped + scissor.skipped),
+                             n(cpuNs));
+                pipeline = vertex = constants = textures = samplers = scissor = {};
+                cpuNs = 0;
                 last = now;
             }
         };
@@ -372,8 +428,28 @@ namespace rhi
                 }
                 if (const char *summary = std::getenv("PS2X_METAL_SUMMARY"); summary && *summary == '1')
                     metalTrace::summaryEnabled = true;
-                if (const char *bindings = std::getenv("PS2X_METAL_BIND_STATS"); bindings && *bindings == '1')
+                if (const char *thermal = std::getenv("PS2X_METAL_THERMAL"); thermal && *thermal == '1' && !desc.offscreen)
+                {
+                    auto changed = std::make_shared<std::atomic<bool>>(true);
+                    m_thermalChanged = changed;
+                    NSProcessInfo *process = [NSProcessInfo processInfo];
+                    m_thermalState = process.thermalState; // Foundation requires a read before registering.
+                    m_thermalObserver = [[NSNotificationCenter defaultCenter]
+                        addObserverForName:NSProcessInfoThermalStateDidChangeNotification object:process queue:nil
+                        usingBlock:^(NSNotification *) { changed->store(true, std::memory_order_release); }];
+                    metalTrace::thermalEnabled = true;
+                    updateThermal();
+                }
+                const char *bindings = std::getenv("PS2X_METAL_BIND_STATS");
+                const char *suppress = std::getenv("PS2X_METAL_BIND_DEDUPE");
+                const char *direct = std::getenv("PS2X_METAL_DIRECT_STREAM");
+                m_directStream = direct && *direct == '1';
+                if ((bindings && *bindings == '1') || (suppress && *suppress == '1'))
+                {
                     m_bindings = std::make_unique<BindingTrace>();
+                    m_bindings->stats = bindings && *bindings == '1';
+                    m_bindings->suppress = suppress && *suppress == '1';
+                }
                 const char *eager = std::getenv("PS2X_METAL_EAGER_CLEAR");
                 m_eagerClear = eager && *eager == '1';
                 const char *resolveClear = std::getenv("PS2X_METAL_RESOLVE_INIT");
@@ -384,6 +460,8 @@ namespace rhi
 
                 if (desc.metalLayer && !desc.offscreen)
                 {
+                    if (m_completions)
+                        m_presentations = std::make_shared<TracePresentations>();
                     m_layer = (__bridge CAMetalLayer *)desc.metalLayer;
                     m_layer.device = device;
                     m_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -423,6 +501,12 @@ namespace rhi
 
             ~MetalDevice() override
             {
+                if (m_thermalObserver)
+                {
+                    [[NSNotificationCenter defaultCenter] removeObserver:m_thermalObserver];
+                    metalThermal::level.store(metalThermal::Level::Nominal, std::memory_order_relaxed);
+                    metalTrace::thermalEnabled = false;
+                }
                 endEncoders();
                 if (m_frameOpen)
                 {
@@ -445,6 +529,8 @@ namespace rhi
                     m_completions->drain();
                     metalTrace::enabled = false;
                 }
+                if (m_presentations)
+                    m_presentations->drain();
                 metalTrace::summaryEnabled = false;
             }
 
@@ -745,6 +831,9 @@ namespace rhi
                 const size_t size = std::max<size_t>(desc.size, 16u);
                 if (desc.dynamic)
                 {
+                    b->frameStream = m_directStream && desc.frameStream && desc.usage == BufferUsage::Vertex && !data;
+                    if (b->frameStream)
+                        return b;
                     b->shadow.assign(size, 0);
                     if (data)
                         std::memcpy(b->shadow.data(), data, desc.size);
@@ -772,9 +861,19 @@ namespace rhi
                 size = std::min(size, b.desc().size);
                 if (b.desc().dynamic)
                 {
-                    std::memcpy(b.shadow.data(), data, size);
-                    if (!placeBuffer(b, size))
-                        return;
+                    if (b.frameStream)
+                    {
+                        if (!placeBuffer(b, data, size, std::max<size_t>(size, 4u)))
+                            return;
+                        if (m_stats)
+                            m_directStreamBytes += size;
+                    }
+                    else
+                    {
+                        std::memcpy(b.shadow.data(), data, size);
+                        if (!placeShadow(b, size))
+                            return;
+                    }
                     m_uploadBytes += size;
                     markBufferRebind(&b);
                     return;
@@ -1153,6 +1252,8 @@ namespace rhi
 
             void present(PresentMode mode) override
             {
+                if (m_thermalChanged)
+                    updateThermal();
                 if (m_inPass)
                     endPass();
                 if (!ensureCommandBuffer())
@@ -1168,7 +1269,11 @@ namespace rhi
                         std::fprintf(stderr, "[rhi] metal: vertical sync %s\n", sync ? "on" : "off");
                     }
                     if (m_drawable)
+                    {
+                        if (m_presentations)
+                            tracePresentation();
                         [m_cmd presentDrawable:m_drawable];
+                    }
                 }
                 commitCommandBuffer("present", m_frameSemaphore);
                 if (m_completions)
@@ -1180,7 +1285,7 @@ namespace rhi
                 m_frameOpen = false;
                 m_pipelineDirty = true;
                 reportStats();
-                if (m_bindings)
+                if (m_bindings && m_bindings->stats)
                     m_bindings->report();
             }
 
@@ -1237,6 +1342,10 @@ namespace rhi
                 {
                     // at most kFrames frames in flight: the ring of the frame kFrames ago is free once it has passed
                     {
+                        if (m_completions)
+                            m_trace.semaphoreFrom = metalTrace::entered == metalTrace::Stage::Upload ? "upload" :
+                                metalTrace::entered == metalTrace::Stage::Begin ? "begin" :
+                                metalTrace::entered == metalTrace::Stage::Window ? "window" : "other";
                         metalTrace::TimedStage timing(metalTrace::Stage::Semaphore, m_completions ? &m_trace.semaphoreNs : nullptr);
                         dispatch_semaphore_wait(m_frameSemaphore, DISPATCH_TIME_FOREVER);
                     }
@@ -1279,6 +1388,27 @@ namespace rhi
             }
 
             uint64_t traceSerial() const { return std::max(m_lastTraceSerial + 1, metalTrace::serial); }
+
+            void tracePresentation()
+            {
+                auto events = m_presentations;
+                events->drain();
+                const size_t index = events->next++ % events->slots.size();
+                auto &slot = events->slots[index];
+                if (slot.serial)
+                {
+                    m_trace.presentation = "queue_full";
+                    return;
+                }
+                slot.serial = traceSerial();
+                m_trace.presentation = "requested";
+                [m_drawable addPresentedHandler:^(id<MTLDrawable> drawable) {
+                  auto &finished = events->slots[index];
+                  const double time = drawable.presentedTime;
+                  finished.time = std::isfinite(time) && time >= 0.0 ? time : -1.0;
+                  finished.ready.store(true, std::memory_order_release);
+                }];
+            }
 
             void commitCommandBuffer(const char *kind, dispatch_semaphore_t releaseFrame)
             {
@@ -1340,16 +1470,32 @@ namespace rhi
                              "buffers=%u dropped=%u command_failures=%u semaphore_ns=%llu command_ns=%llu drawable_ns=%llu "
                              "readback_ns=%llu commit_ns=%llu library_ns=%llu pipeline_ns=%llu libraries=%u pipeline_misses=%u "
                              "pipeline_failures=%u readbacks=%u resolves=%u resolve_copies=%u suspensions=%u sample_mask=%u "
-                             "resolve_clears_avoided=%u\n",
+                             "resolve_clears_avoided=%u semaphore_from=%s presentation=%s content=%llu metal_draws=%llu\n",
                              ns(serial), view, ns(inLoop ? metalTrace::startNs : 0), ns(inLoop ? metalTrace::gameEpochNs : 0),
                              ns(metalTrace::nowNs()), m_trace.buffers, m_trace.dropped, m_trace.commandFailures,
                              ns(m_trace.semaphoreNs), ns(m_trace.commandNs), ns(m_trace.drawableNs), ns(m_trace.readbackNs),
                              ns(m_trace.commitNs), ns(m_trace.libraryNs), ns(m_trace.pipelineNs), m_trace.libraries,
                              m_trace.pipelineMisses, m_trace.pipelineFailures, m_trace.readbacks, m_trace.resolves,
-                             m_trace.resolveCopies, m_trace.suspensions, m_trace.sampleMask, m_trace.resolveClearsAvoided);
+                             m_trace.resolveCopies, m_trace.suspensions, m_trace.sampleMask, m_trace.resolveClearsAvoided,
+                             m_trace.semaphoreFrom, m_trace.presentation, ns(inLoop ? metalTrace::content : 0), ns(m_drawsThisFrame));
                 m_lastTraceSerial = serial;
                 m_trace = {};
                 m_completions->drain();
+            }
+
+            void updateThermal()
+            {
+                if (m_thermalChanged->exchange(false, std::memory_order_acquire))
+                    m_thermalState = [NSProcessInfo processInfo].thermalState;
+                if (m_thermalState < NSProcessInfoThermalStateNominal || m_thermalState > NSProcessInfoThermalStateCritical)
+                    return;
+                const auto applied = m_thermalPolicy.update(static_cast<metalThermal::Level>(m_thermalState),
+                                                            metalThermal::Policy::Clock::now());
+                if (metalThermal::level.exchange(applied, std::memory_order_relaxed) != applied)
+                    std::fprintf(stderr, "[metal-thermal] state=%s policy=%s now_ns=%llu game_epoch_ns=%llu\n", thermalName(m_thermalState),
+                                 thermalName(static_cast<NSProcessInfoThermalState>(applied)),
+                                 static_cast<unsigned long long>(metalTrace::nowNs()),
+                                 static_cast<unsigned long long>(metalTrace::gameEpochNs));
             }
 
             void reportSummary()
@@ -1359,14 +1505,7 @@ namespace rhi
                     return;
                 m_summaryLastNs = now;
 
-                const char *thermal = "unknown";
-                switch ([[NSProcessInfo processInfo] thermalState])
-                {
-                case NSProcessInfoThermalStateNominal: thermal = "nominal"; break;
-                case NSProcessInfoThermalStateFair: thermal = "fair"; break;
-                case NSProcessInfoThermalStateSerious: thermal = "serious"; break;
-                case NSProcessInfoThermalStateCritical: thermal = "critical"; break;
-                }
+                NSProcessInfo *process = [NSProcessInfo processInfo];
                 timespec cpu{};
                 const long long cpuNs = clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &cpu) == 0
                                             ? cpu.tv_sec * 1'000'000'000ll + cpu.tv_nsec : -1;
@@ -1374,12 +1513,13 @@ namespace rhi
                 const auto number = [](uint64_t value) { return static_cast<unsigned long long>(value); };
                 std::fprintf(stderr, "[metal-summary] sample now_ns=%llu game_epoch_ns=%llu thermal=%s cpu_ns=%lld "
                                      "allocated_bytes=%llu recommended_bytes=%llu view=%s surface=%llux%llu "
-                                     "vsync=%d sample_mask=%u\n",
-                             number(now), number(metalTrace::gameEpochNs), thermal, cpuNs,
+                                     "vsync=%d sample_mask=%u low_power=%d policy=%s\n",
+                             number(now), number(metalTrace::gameEpochNs), thermalName(process.thermalState), cpuNs,
                              number(m_device.currentAllocatedSize), number(m_device.recommendedMaxWorkingSetSize),
                              m_layer ? (surface ? "drawable" : "no_drawable") : "offscreen",
                              number(surface.width), number(surface.height),
-                             m_layer ? int(m_layer.displaySyncEnabled) : -1, m_summarySampleMask);
+                             m_layer ? int(m_layer.displaySyncEnabled) : -1, m_summarySampleMask, int(process.lowPowerModeEnabled),
+                             m_thermalChanged ? thermalName(static_cast<NSProcessInfoThermalState>(m_thermalPolicy.applied)) : "off");
                 m_summarySampleMask = 0;
             }
 
@@ -1510,6 +1650,8 @@ namespace rhi
             {
                 if (!m_pipeline || m_scissorEmpty || !startRendering())
                     return false;
+                auto *b = m_bindings.get();
+                const BindingTrace::CpuTimer timer{b && b->stats ? b : nullptr};
                 if (m_pipelineDirty)
                 {
                     id<MTLRenderPipelineState> state = variant(*m_pipeline, m_passColorFormat, m_passDepthFormat, m_passSamples);
@@ -1517,12 +1659,14 @@ namespace rhi
                         return false;
                     id<MTLDepthStencilState> depth = depthState(m_pipeline->desc.depth, m_passDepth != nil);
                     const MTLDepthClipMode clip = m_pipeline->desc.depthClip ? MTLDepthClipModeClip : MTLDepthClipModeClamp;
-                    if (m_bindings && m_enc)
-                        m_bindings->encoder.pipeline.record({state, depth, clip}, m_bindings->pipeline);
-                    [m_enc setRenderPipelineState:state];
-                    [m_enc setDepthStencilState:depth];
-                    [m_enc setDepthClipMode:clip];
-                    [m_enc setCullMode:MTLCullModeNone];
+                    if (!b || b->needsBind(b->encoder.pipeline, state, b->pipeline))
+                        [m_enc setRenderPipelineState:state];
+                    if (!b || b->needsBind(b->encoder.depth, depth, b->pipeline))
+                        [m_enc setDepthStencilState:depth];
+                    if (!b || b->needsBind(b->encoder.clip, clip, b->pipeline))
+                        [m_enc setDepthClipMode:clip];
+                    if (!b || b->needsBind(b->encoder.cull, MTLCullModeNone, b->pipeline))
+                        [m_enc setCullMode:MTLCullModeNone];
                     m_pipelineDirty = false;
                 }
                 if (m_viewportDirty)
@@ -1532,7 +1676,8 @@ namespace rhi
                 }
                 if (m_scissorDirty)
                 {
-                    [m_enc setScissorRect:m_scissor];
+                    if (!b || b->needsBind(b->encoder.scissor, {m_scissor.x, m_scissor.y, m_scissor.width, m_scissor.height}, b->scissor))
+                        [m_enc setScissorRect:m_scissor];
                     m_scissorDirty = false;
                 }
                 if (m_blendDirty)
@@ -1549,9 +1694,8 @@ namespace rhi
                         if (!resolveBuffer(*m_vertexBuffer, buf, offset))
                             return false;
                         offset += m_vertexOffset;
-                        if (m_bindings && m_enc)
-                            m_bindings->encoder.vertex.record({buf, offset}, m_bindings->vertex);
-                        [m_enc setVertexBuffer:buf offset:offset atIndex:kVertexBufferIndex];
+                        if (!b || b->needsBind(b->encoder.vertex, {buf, offset}, b->vertex))
+                            [m_enc setVertexBuffer:buf offset:offset atIndex:kVertexBufferIndex];
                     }
                     m_vertexDirty = false;
                 }
@@ -1563,10 +1707,11 @@ namespace rhi
                     size_t offset = 0;
                     if (m_constants[slot] && !resolveBuffer(*m_constants[slot], buf, offset))
                         return false;
-                    if (m_bindings && m_enc)
-                        m_bindings->encoder.constants[slot].record({buf, offset}, m_bindings->constants);
-                    [m_enc setVertexBuffer:buf offset:offset atIndex:slot];
-                    [m_enc setFragmentBuffer:buf offset:offset atIndex:slot];
+                    if (!b || b->needsBind(b->encoder.constants[slot], {buf, offset}, b->constants, 2))
+                    {
+                        [m_enc setVertexBuffer:buf offset:offset atIndex:slot];
+                        [m_enc setFragmentBuffer:buf offset:offset atIndex:slot];
+                    }
                 }
                 m_constantsDirty = 0;
                 for (uint32_t slot = 0; m_texturesDirty && slot < kTextureSlots; ++slot)
@@ -1577,13 +1722,10 @@ namespace rhi
                     if (!t || t == m_passColor || t == m_passDepth) // D3D unbinds a texture that is the target: zeros
                         t = m_dummyTexture;
                     id<MTLSamplerState> sampler = m_textures[slot].sampler ? m_textures[slot].sampler : m_defaultSampler;
-                    if (m_bindings && m_enc)
-                    {
-                        m_bindings->encoder.textures[slot].record(t, m_bindings->textures);
-                        m_bindings->encoder.samplers[slot].record(sampler, m_bindings->samplers);
-                    }
-                    [m_enc setFragmentTexture:t atIndex:slot];
-                    [m_enc setFragmentSamplerState:sampler atIndex:slot];
+                    if (!b || b->needsBind(b->encoder.textures[slot], t, b->textures))
+                        [m_enc setFragmentTexture:t atIndex:slot];
+                    if (!b || b->needsBind(b->encoder.samplers[slot], sampler, b->samplers))
+                        [m_enc setFragmentSamplerState:sampler atIndex:slot];
                 }
                 m_texturesDirty = 0;
                 return true;
@@ -1635,20 +1777,25 @@ namespace rhi
                 return dst;
             }
 
-            bool placeBuffer(MtlBuffer &b, size_t size)
+            bool placeBuffer(MtlBuffer &b, const void *data, size_t copied, size_t reserved)
             {
                 id<MTLBuffer> buf;
                 size_t offset;
-                // constant buffers whole (the shader may read past what was written), others what was written
-                const size_t bytes = b.desc().usage == BufferUsage::Constant ? b.shadow.size() : std::max<size_t>(size, 4u);
-                uint8_t *dst = ringAlloc(bytes, buf, offset);
+                uint8_t *dst = ringAlloc(reserved, buf, offset);
                 if (!dst)
                     return false;
-                std::memcpy(dst, b.shadow.data(), std::min(bytes, b.shadow.size()));
+                if (copied)
+                    std::memcpy(dst, data, copied);
                 b.placed = buf;
                 b.placedOffset = offset;
                 b.placedFrame = m_frameSerial;
                 return true;
+            }
+
+            bool placeShadow(MtlBuffer &b, size_t size)
+            {
+                const size_t bytes = b.desc().usage == BufferUsage::Constant ? b.shadow.size() : std::max<size_t>(size, 4u);
+                return placeBuffer(b, b.shadow.data(), std::min(bytes, b.shadow.size()), bytes);
             }
 
             bool resolveBuffer(MtlBuffer &b, __strong id<MTLBuffer> &buf, size_t &offset)
@@ -1660,8 +1807,16 @@ namespace rhi
                     return true;
                 }
                 // A later frame needs its own copy of the buffer.
-                if (b.placedFrame != m_frameSerial && !placeBuffer(b, b.shadow.size()))
-                    return false;
+                if (b.placedFrame != m_frameSerial)
+                {
+                    if (b.frameStream)
+                    {
+                        m_failure = "Metal frame stream used before its update";
+                        return false;
+                    }
+                    if (!placeShadow(b, b.shadow.size()))
+                        return false;
+                }
                 buf = b.placed;
                 offset = b.placedOffset;
                 return true;
@@ -1716,6 +1871,10 @@ namespace rhi
                                      "allocations=%zu allocated_bytes=%zu\n",
                              retained, idleOversize, m_statRingPeakUsed, m_statRingAllocations, m_statRingAllocatedBytes);
                 m_statRingPeakUsed = m_statRingAllocations = m_statRingAllocatedBytes = 0;
+                if (m_directStream)
+                    std::fprintf(stderr, "[rhi] metal direct stream: shadow_bytes_avoided=%llu\n",
+                                 static_cast<unsigned long long>(m_directStreamBytes));
+                m_directStreamBytes = 0;
                 m_resolveClearsAvoided = 0;
                 m_uploadBytes = 0;
                 m_statStart = now;
@@ -1737,6 +1896,8 @@ namespace rhi
             bool m_stats = false;
             bool m_eagerClear = false;
             bool m_resolveInit = false;
+            bool m_directStream = false;
+            uint64_t m_directStreamBytes = 0;
             uint64_t m_elidedClears = 0;
             uint64_t m_resolveClearsAvoided = 0;
             bool m_msaaClampReported = false;
@@ -1747,6 +1908,11 @@ namespace rhi
             std::unordered_map<uint32_t, id<MTLDepthStencilState>> m_depthStates;
             double m_libraryMs = 0.0, m_pipelineMs = 0.0;
             std::shared_ptr<TraceCompletions> m_completions;
+            std::shared_ptr<TracePresentations> m_presentations;
+            std::shared_ptr<std::atomic<bool>> m_thermalChanged;
+            id m_thermalObserver = nil;
+            NSProcessInfoThermalState m_thermalState = NSProcessInfoThermalStateNominal;
+            metalThermal::Policy m_thermalPolicy;
             std::unique_ptr<BindingTrace> m_bindings;
             TraceFrame m_trace;
             uint64_t m_lastTraceSerial = 0;

@@ -25,6 +25,7 @@
 #include "runtime/gs/gs_hw.h"
 #include "runtime/ps2_perf.h"
 #include "runtime/ps2_present.h"
+#include "rhi/metal/thermal_policy.h"
 
 #include <algorithm>
 #include <atomic>
@@ -72,6 +73,12 @@ namespace vcs
 
         bool independent() { return g_timing.load(std::memory_order_relaxed) == static_cast<int>(Timing::Independent); }
 
+        bool thermalCap()
+        {
+            using namespace rhi::metalThermal;
+            return level.load(std::memory_order_relaxed) >= Level::Serious;
+        }
+
         uint64_t hostNs()
         {
             return static_cast<uint64_t>(
@@ -87,6 +94,8 @@ namespace vcs
             const double limit = minStep() < kDefaultMinStep ? 0.0 : kMaxFps;
             if (limit > 0.0 && (fps <= 0.0 || fps > limit))
                 fps = limit;
+            if (thermalCap() && (fps <= 0.0 || fps > 30.0))
+                fps = 30.0;
             return fps;
         }
 
@@ -121,7 +130,7 @@ namespace vcs
         PS2_GUEST_CC void countVBlank(uint8_t *rdram, R5900Context *ctx, PS2Runtime *)
         {
             const uint32_t at = GPR_U32(ctx, 4) + 4u;
-            const bool sixty = !independent() && g_cap.load(std::memory_order_relaxed) != 30;
+            const bool sixty = !independent() && !thermalCap() && g_cap.load(std::memory_order_relaxed) != 30;
             write32(rdram, at, read32(rdram, at) + (sixty ? 2u : 1u));
             ctx->pc = GPR_U32(ctx, 31);
         }
@@ -139,7 +148,7 @@ namespace vcs
             if (!started)
             {
                 std::memcpy(&base, rdram + (g_fl.prevTicks & 0x01FFFFFFu), 8);
-                originNs = hostNs();
+                originNs = hostNs() - rhi::metalThermal::guestPauseTime.count();
                 started = true;
             }
             uint64_t elapsed; // ticks since the start of independent timing
@@ -147,7 +156,7 @@ namespace vcs
                 elapsed = ++calls * kBusHz / fps;
             else
             {
-                const uint64_t ns = hostNs() - originNs;
+                const uint64_t ns = hostNs() - rhi::metalThermal::guestPauseTime.count() - originNs;
                 elapsed = (ns / 1000000000ull) * kBusHz + (ns % 1000000000ull) * kBusHz / 1000000000ull;
             }
             // Whole milliseconds, the rest carried to the next frame: CTimer adds each frame's milliseconds truncated
@@ -262,7 +271,7 @@ namespace vcs
         // the real one is put back as CTimer::Update starts (timerUpdate), which counts the next frame on it.
         PS2_GUEST_CC void twoDPass(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
         {
-            const bool fast = independent() ? effectiveFps() != 30.0 : g_cap.load(std::memory_order_relaxed) != 30;
+            const bool fast = independent() ? effectiveFps() != 30.0 : !thermalCap() && g_cap.load(std::memory_order_relaxed) != 30;
             if (fast && !g_counterSwapped)
             {
                 g_realCounter = read32(rdram, g_fl.frameCounter);

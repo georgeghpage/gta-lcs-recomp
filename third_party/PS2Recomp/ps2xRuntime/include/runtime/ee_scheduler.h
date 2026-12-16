@@ -291,6 +291,7 @@ public:
     // independent timing), whose idle time would otherwise not advance emulated time. Never moves the clock past
     // the chain: an EE ahead of it is held at every due VBlank until that VBlank's real-time moment.
     void syncToRealTime(uint64_t maxCycles) noexcept;
+    void deferHostDeadlines(std::chrono::nanoseconds elapsed); // [gta-recomp] resume a deliberate frame-boundary pause
     [[nodiscard]] bool isExecutingGuest() const noexcept;
 
     // Kernel object API. All calls except postEvent/requestStop execute on the

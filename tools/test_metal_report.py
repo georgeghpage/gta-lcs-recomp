@@ -81,6 +81,41 @@ class MetalReportTest(unittest.TestCase):
         self.assertEqual(summary["host_gaps_over_16_67_ms"], 1)
         self.assertEqual(summary["resolve_allocation_clears_avoided"], 1)
 
+    def test_displayed_callbacks_and_coverage(self):
+        common = dict(presentation="requested", content=4, metal_draws=100, semaphore_from="upload", semaphore_ns=900000)
+        lines = [host_frame(i, 2000000000 + i * 16_000_000, **common) for i in range(1, 6)]
+        lines.extend([
+            host_frame(6, 2100000000, **(common | dict(presentation="queue_full"))),
+            host_frame(7, 2120000000, **(common | dict(view="offscreen", presentation="not_requested"))),
+            "[metal-trace] presented frame=4 time=20.050\n",
+            "[metal-trace] presented frame=1 time=20.000\n",
+            "[metal-trace] presented frame=2 time=0.000\n",
+            "[metal-trace] presented frame=5 time=-1.000\n",
+            "[metal-trace] presented frame=7 time=20.060\n",
+            "[metal-trace] presented frame=4 time=20.051\n",
+        ])
+        report = trace_summary(lines)
+        present = report["window"]["presentation"]
+        self.assertEqual(present["outcomes"], dict(displayed=2, zero_time=1, invalid_time=1,
+                                                  missing_callback=1, queue_full=1, offscreen=1))
+        self.assertEqual(present["repeated_content"], 1)
+        self.assertEqual(present["intervals_over_33_33_ms"], 1)
+        self.assertEqual(present["draws_per_displayed_frame"]["p50"], 100)
+        self.assertEqual(report["window"]["semaphore_wait_ms_by_stage"]["upload"]["samples"], 7)
+        self.assertEqual(report["whole_trace_integrity"]["unexpected_drawable_callbacks"], 1)
+        self.assertEqual(report["whole_trace_integrity"]["malformed_or_duplicate_records"], 1)
+        self.assertNotIn("presentation", trace_summary([host_frame(1, 2000000000)])["window"])
+
+    def test_power_and_fallback_samples(self):
+        report = metal_summary([summary_sample(1), summary_sample(6, low_power=1, policy="serious"),
+                                summary_sample(11, low_power=0, policy="fair"),
+                                "[metal-thermal] state=critical policy=critical now_ns=3000000000 game_epoch_ns=1000000000\n"])["window"]
+        self.assertNotIn("low_power", report["samples"][0])
+        self.assertTrue(report["samples"][1]["low_power"])
+        self.assertFalse(report["samples"][2]["low_power"])
+        self.assertEqual(report["thermal_policy_samples"], [dict(t_s=5.0, policy="serious"), dict(t_s=10.0, policy="fair")])
+        self.assertEqual(report["thermal_policy_events"], [dict(t_s=2.0, thermal="critical", policy="critical")])
+
     def test_short_truncated_trace_keeps_unknown_gpu_times_visible(self):
         report = trace_summary([
             host_frame(1, 2000000000, buffers=6, dropped=1), buffer(1, 2, status="missing_time"),
@@ -219,6 +254,24 @@ class MetalReportTest(unittest.TestCase):
         self.assertEqual(result["metal_bindings"]["pipeline"], dict(identical=1, requested=7))
         self.assertEqual(result["pending_skip_identical"], 60)
         self.assertEqual(result["pending_skip_differ"], 1)
+
+    def test_candidate_work_counters(self):
+        result = log_summary([
+            "[metal-bindings] pipeline=2/4 vertex=0/1 constants=2/2 textures=1/1 samplers=1/1 scissor=1/2 skipped=7 cpu_ns=80",
+            "[rhi] metal direct stream: shadow_bytes_avoided=8192",
+            "[upload-layout] builds=1 hits=4 evictions=0 bytes=8192 total_us=30 build_us=10 verified=4 mismatches=0 jobs=0",
+            "[upload-layout] builds=0 hits=2 evictions=1 bytes=4096 total_us=10 build_us=0 verified=2 mismatches=0 jobs=2",
+            "[texture-jobs] inline=1 waits=2 wait_us=30 retries=0",
+            "[native-batch] stage=execute world=10 other=2 runs=1 longest=4 possible_saved=3 same_mesh=1 different_mesh=2 "
+            "barrier=2 kind=1 ineligible=2 state=2 transform=2",
+        ])
+        self.assertEqual(result["metal_bindings"]["skipped_metal_calls"], 7)
+        self.assertEqual(result["metal_bindings"]["prepare_draw_cpu_ns"], 80)
+        self.assertEqual(result["shadow_bytes_avoided"], 8192)
+        self.assertEqual(result["upload_layouts"]["hits"], 6)
+        self.assertEqual(result["upload_layouts"]["peak_bytes"], 8192)
+        self.assertEqual(result["texture_jobs"]["wait_us"], 30)
+        self.assertEqual(result["native_batch"]["execute"]["possible_saved"], 3)
 
     def test_spin_outcomes_by_role(self):
         result = log_summary([

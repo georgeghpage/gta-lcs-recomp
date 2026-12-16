@@ -15,6 +15,8 @@
 #include "runtime/ps2_audio_out.h"
 #include "runtime/ps2_control.h"
 #include "runtime/ps2_pad.h"
+#include "runtime/ee_scheduler.h"
+#include "rhi/metal/thermal_policy.h"
 #include "settings/settings.h"
 
 #include <algorithm>
@@ -1831,8 +1833,24 @@ namespace vcs::input
 
     void holdInBackground(PS2Runtime *runtime)
     {
-        while (g_backgroundPause.load(std::memory_order_relaxed) && !runtime->isStopRequested())
+        using namespace rhi::metalThermal;
+        const auto critical = [] { return level.load(std::memory_order_relaxed) == Level::Critical; };
+        while ((g_backgroundPause.load(std::memory_order_relaxed) || critical()) && !runtime->isStopRequested())
+        {
+            if (critical())
+            {
+                const auto start = ps2x::hostNow();
+                guestPaused.store(true, std::memory_order_relaxed);
+                while (critical() && !runtime->isStopRequested())
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(ps2x::hostNow() - start);
+                guestPauseTime += elapsed;
+                runtime->eeScheduler().deferHostDeadlines(elapsed);
+                guestPaused.store(false, std::memory_order_relaxed);
+                continue;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
     }
 
     void stopVibration() { gamepadRumble(0.0f, 0.0f); }

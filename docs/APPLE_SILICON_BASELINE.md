@@ -85,7 +85,8 @@ second use two adjacent samples inside the chosen window. Values above one repre
 across multiple threads. Thermal transitions and allocated-byte peaks are limited to sampled
 moments. A hung host stops emitting summaries. Metal allocation bytes and the recommended
 working-set size describe the selected device. The recommendation is a performance threshold.
-Thermal state describes system pressure. Temperature, energy and clock throttling need
+Thermal state describes system pressure. New samples also include the system's Low Power Mode flag
+and the applied thermal policy. Temperature, energy and clock throttling need
 independent measurements.
 
 Use the summary for the first paired comparisons on an authorized host. Start at 2×, 60 FPS and
@@ -109,6 +110,14 @@ the same IDs. GPU timestamps come from completion handlers. A bounded mailbox pa
 writer. The report distinguishes dropped records, buffer failures, missing timestamps, offscreen work, frames
 without a drawable and partial traces. GPU sum and span percentiles include only frames with valid timestamps
 for all buffers. The sum describes command-buffer intervals and the span includes gaps between them.
+
+The frame line also gives the stage that first waited for the two-frame semaphore and the number of
+actual Metal draw calls, including additional passes and the window composition. Onscreen drawable
+callbacks carry the same frame ID and raw presentation time. The report distinguishes zero times,
+invalid times, missing callbacks, queue overflow, unavailable drawables and offscreen work. A repeat
+means consecutive successful callbacks used the same GS composition or movie upload. Overlays can
+change independently. Intervals come from successive successful callbacks and include gaps in
+coverage. [Apple's drawable timestamps](https://developer.apple.com/documentation/metal/mtldrawable/presentedtime)
 
 Pass the paired game CSV and log to `metal_report.py`. Its trace window selects host starts using the same
 monotonic epoch as the game CSV. Its integrity counts describe the whole trace, including completions without
@@ -145,10 +154,11 @@ The copy and ring counters are reported under `whole_log_only`.
 ### Submission and upload accounting
 
 `PS2X_METAL_BIND_STATS=1` reports identical and requested bindings that reach Metal's draw preparation,
-after the existing dirty flags have coalesced setters. It compares pipeline, depth state and depth clip
-together, buffer slices by Metal buffer and byte offset, and textures and samplers after the dummy/default
-substitutions. The observation resets whenever an encoder ends, including for blits. No bindings are
-suppressed. The saved logs contain no effective binding counts.
+after the existing dirty flags have coalesced setters. It compares pipeline, depth, depth clip, cull mode
+and scissor independently, buffer slices by Metal buffer and byte offset, and textures and samplers
+after the dummy/default substitutions. The observation resets whenever an encoder ends, including for
+blits. `PS2X_METAL_BIND_DEDUPE=1` suppresses identical calls within that encoder. The stats include
+actual skips and thread CPU time inside draw preparation. Keep stats set on both sides of that comparison.
 
 Keep the texture checks in separate runs. With normal post-hash skipping enabled,
 `PS2X_HW_PENDING_COMPARE=verify` checks pre-hash candidates against the existing skip decision. Use
@@ -166,7 +176,9 @@ for partial overwrites, palette changes, wrapping or target overlap on the newer
 Each completed spin episode records whether work became ready during the spin, before the condition
 variable needed to wait, or after entering its wait path. The latter does not measure time physically
 parked. The older blocked-time reports cannot show whether shortening a spin would save CPU time.
-Spin limits, frame depth and pacing use the existing values.
+Frame depth and pacing use the existing values. Try a lower budget for one role at a time through
+`PS2X_GS_CONSUMER_SPINS`, `PS2X_GS_PRODUCER_SPINS` and `PS2X_GS_DRAIN_SPINS`. Their defaults are
+4,000, 2,000 and 4,000 iterations respectively, and zero goes straight to the existing wait predicate.
 
 Across printed base intervals, 6,076,783 of 13,010,801 whole transfers were skipped (46.71%), and 1,540,361 of 1,541,530 cache lookups hit (99.92%). Repeated binds and memo hits bypass those lookups. The audio logs recorded 562,598 dropped frames in base, 56,167 in gsprof, 46,413 in high and 69,845 in native, including startup. These totals cover different durations and exclude any unreported tail.
 
@@ -175,6 +187,68 @@ Its launcher log identifies Apple M2 Metal, 4:3 and VSync enabled. The recorded 
 internal scale or MSAA for that session. Over 281 samples in 4.683 seconds it averaged 60 FPS with
 16.721 ms p99 and zero underruns. 280 samples had 11 draws. The single 123,026 ms GS batch included work
 outside this window, so it is excluded from the timing summary. This recording establishes a light workload.
+
+## Fixed 2× engine candidates
+
+The saved F4 recordings below cover seconds 20–119.4 and exclude startup and the overlapping
+Shift+F4 histories. The 22:33 launcher log names its CSV and the local ARM64 ThinLTO build stamp
+is `432ffef`. The 22:12 recording used `8c2416f`. The captures used different builds and routes.
+
+| Recording or candidate | Power mode | Game samples | Game FPS | p99 ms | Over 20 ms | Over 33.33 ms | Underruns |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `perf_20261215_221215.csv` | Unknown | 5,964 | 60.00 | 16.781 | 1 | 0 | 0 |
+| `perf_20261215_223329.csv` | Low Power, owner reported | 3,323 | 33.44 | 58.231 | 2,821 | 1,005 | 1 |
+| Updated engine | Automatic and Low Power pending | — | — | — | — | — | — |
+
+| Recording | Elapsed window | Game FPS | p99 ms | Over 20 ms | Over 33.33 ms | Underruns |
+|---|---|---:|---:|---:|---:|---:|
+| 22:12 | 20–69.7 s | 60.00 | 16.760 | 1 | 0 | 0 |
+| 22:12 | 69.7–119.4 s | 60.00 | 16.965 | 0 | 0 | 0 |
+| 22:33 | 20–69.7 s | 35.32 | 57.724 | 1,397 | 420 | 0 |
+| 22:33 | 69.7–119.4 s | 31.55 | 58.333 | 1,424 | 585 | 1 |
+
+The saved runs leave GPU spans, displayed-frame coverage, temperature, system thermal pressure,
+energy per displayed frame and the cause of the late slowdown unknown.
+
+| Switch | Operation and paired check |
+|---|---|
+| `PS2X_METAL_BIND_DEDUPE=1` | Suppress repeated effective bindings. Compare actual skipped Metal calls and prepare-draw CPU time with `PS2X_METAL_BIND_STATS=1` and `PS2X_HW_CB_LOG=1`. |
+| `PS2X_METAL_DIRECT_STREAM=1` | Write standard GS vertices and transient native vertices directly to a fresh slice of the same aligned two-frame upload ring. The slices have frame-local contents. The normal ring-allocation failure path applies. `PS2X_RHI_STATS=1` reports shadow bytes avoided. |
+| `PS2X_HW_UPLOAD_LAYOUT_CACHE=1` | Reuse absolute CT16 → T4 and CT32 → T8 offset tables. The GS rechecks source length, queued writers and color/depth overlap before reuse. Wrapped, aliased and incomplete layouts use the reference. Up to 64 maps and 4 MiB of cached offset payload. `PS2X_HW_UPSTATS=1` gives map costs and verification coverage. |
+| `PS2X_HW_ADAPTIVE_TEXTURES=1` | On Metal, compare against the current two helpers and against inline creation with `PS2X_HW_EARLY_TEXTURES=0`. The existing queue has up to eight waiting jobs, one to four user-initiated helpers driven by ready work and CPU count, and one helper limit at fair pressure. Serious pressure stops admissions. First use can claim queued work, and a failed helper allocation gets one ordered retry. |
+| `PS2X_HW_NATIVE_BATCH_STATS=1` | Count eligible adjacent static opaque world strips, calculate potential saved draws, and identify breaks and same-mesh runs. Record and execution counts are printed separately. No batch submission is enabled. |
+| `PS2X_METAL_THERMAL=1` | Observe macOS thermal notifications for the onscreen Metal device. Fair defers new optional HUD upscales. Serious lowers the game and host caps to at most 30 FPS. Critical parks the game at its existing frame-boundary pause point, keeps audio queued, and slows host refresh to 10 Hz. Recovery climbs back one step per 30 seconds of lower pressure. User settings and focus rules still apply. |
+
+Unset each switch to roll back its experiment. The new paths default off while device results are pending.
+Adaptive decode also needs the layout switch. It freezes pending source bytes, the converted palette and a
+shared immutable map only for eligible larger jobs. The GS classifies glyph textures synchronously. The
+existing texture keys, LRU and ordered `TexCreate`/`TexDelete` commands coalesce requests and prevent an
+old job from publishing to a new texture. The texture cache log gives nominal bytes and recent recreates
+with bounded history. Queue bytes come from `[upload] lazy`, native disc-read service from `VCS_STREAM_LOG=1`,
+and first-use helper waits from `[texture-jobs]`. A clipped frame or scene boundary can separate these events.
+The game thread owns EE and IOP deadlines, the GS stage owns VRAM and the CLUT, and Metal command encoding
+stays on the main thread. Measure active CPU time and runnable delay by role in Instruments before moving
+more work. [Apple's thermal notification guidance](https://developer.apple.com/documentation/xcode/responding-to-power-notifications)
+
+Source review kept full history and filtered reflection footprints. Vertex pages, indexed strip batching,
+instancing and packet bypass await measured compatible runs and screenshots. The effect and semaphore
+traces should decide which GPU changes to try. Keep thermal fallback periods separate from 60 FPS comparisons.
+
+Run `tools/test_metal_report.py` and the standalone `third_party/PS2Recomp/ps2xTest/gs_cache` suite on the
+authorized host. Its `gs_cache.m2` tests cover encoder invalidation, native-run barriers, layouts against
+swizzled VRAM, palette changes, short writes, overlap rejection, wrapping, eviction, first-use ownership,
+and thermal transitions. On-device run `PS2X_HW_DECODE_VERIFY=1` and `PS2X_HW_CLUT_VERIFY=1` with exercised
+cases and zero mismatches, then separate `PS2X_HW_PENDING_COMPARE=verify` and `PS2X_HW_PENDING_SKIP=verify`
+captures. Decode verification keeps texture unpacking on the GS. Compare threaded delivery separately with
+screenshot, glyph, streamed-texture, and save/load checks. Time with verification disabled.
+
+Pair the updated build against itself with the switch off and on, in both Automatic and Low Power Mode.
+Repeat in reverse order after cooling. Require sustained near-60 FPS at fixed 2×, p99 at or below 17.5 ms,
+stable memory, zero audio underruns or drops, and matching visual, timing, mission and input behavior.
+Report early and late windows, presentation coverage and gaps, and any thermal fallback separately. Compare
+energy at the same delivered frame rate and amount of play. Record the measurement tool, energy domain and
+duration, divide measured joules by frames confirmed onscreen, and report repeats separately. A thermal state
+change measures system pressure. A temperature claim needs comparable temperature measurements.
 
 ## Regression design for a separate test host
 

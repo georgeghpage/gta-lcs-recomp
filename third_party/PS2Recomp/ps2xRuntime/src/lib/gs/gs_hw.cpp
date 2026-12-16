@@ -6,11 +6,16 @@
 #include "runtime/gs/ps2_gs_memory.h" // [gta-recomp] RectBlocks (lazy uploads)
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_draw_source.h" // [gta-recomp] DrawSources
+#include "gs_upload_layout.h" // [gta-recomp] cached cross-format bit offsets
+#include "gs_native_batch.h" // [gta-recomp] native strip eligibility counters
+#include "gs_texture_job.h" // [gta-recomp] first-use ownership
 
 #include "runtime/ps2_control.h" // [gta-recomp] keys: physical or injected
 
 #include "render/gs_shaders.h" // [gta-recomp] D3D11 (RHI) execution
 #include "rhi/rhi.h"
+#include "rhi/metal/host_trace.h" // [gta-recomp] displayed GS composition identity
+#include "rhi/metal/thermal_policy.h" // [gta-recomp] defer optional HUD jobs
 #include "runtime/ps2_hle_survey.h"
 
 #include <algorithm>
@@ -28,12 +33,16 @@
 #include <mutex>
 #include <map>
 #include <new>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <cmath>  // [gta-recomp] libstdc++ (Linux) does not bring it in
 #include "runtime/ps2_host_std.h"
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 
 namespace
 {
@@ -356,12 +365,23 @@ namespace
     // pixels go there, the texture comes back; the main thread takes it when it executes the TexCreate.
     struct EarlyTexture
     {
+        struct FrozenUpload
+        {
+            std::shared_ptr<const gsUploadLayout::Map> layout;
+            std::vector<uint8_t> source;
+            uint32_t palette[256];
+        };
+
         uint32_t w = 0, h = 0;
         bool mipChain = false; // anisotropic filtering: buildMipChain there
+        bool adaptive = false;
+        std::unique_ptr<const FrozenUpload> upload;
         std::vector<uint32_t> pixels, mips;
         size_t bytes = 0;
         std::unique_ptr<rhi::Texture> made;
-        std::atomic<bool> done{false};
+        gsTextureJob::Claim claim;
+
+        void make(rhi::Device &dev);
     };
 
     struct TexCreate
@@ -426,6 +446,28 @@ namespace
             src = dst;
             dst += size_t(dw) * dh;
             sw = dw, sh = dh;
+        }
+    }
+
+    void EarlyTexture::make(rhi::Device &dev)
+    {
+        if (upload && pixels.empty())
+            upload->layout->unpack(upload->source, pixels, upload->palette);
+        rhi::TextureDesc d{w, h, rhi::Format::RGBA8, rhi::UsageSampled, "gs texture"};
+        if (mipChain)
+        {
+            buildMipChain(pixels, w, h, mips);
+            const void *levels[16];
+            made = dev.createTextureLevels(d, levels, mipLevels(pixels, mips, w, h, levels));
+        }
+        else
+            made = dev.createTexture(d, pixels.data(), w * 4u);
+        bytes = (pixels.size() + mips.size()) * 4u;
+        if (made || !adaptive)
+        {
+            std::vector<uint32_t>().swap(pixels);
+            std::vector<uint32_t>().swap(mips);
+            upload.reset();
         }
     }
 
@@ -497,6 +539,42 @@ namespace
         uint32_t cpuDisplayW = 0, cpuDisplayH = 0;
         bool displayFromRt = false;
         uint32_t displayFbp = 0, displayX = 0, displayY = 0, displayW = 0, displayH = 0;
+    };
+
+    struct NativeBatchStats : gsNativeBatch::Stats
+    {
+        static bool enabled()
+        {
+            static const bool on = [] {
+                const char *e = std::getenv("PS2X_HW_NATIVE_BATCH_STATS");
+                return e && *e == '1';
+            }();
+            return on;
+        }
+
+        void note(const Frame &frame, size_t ci, const NativeDrawCmd &draw)
+        {
+            const NativeDrawCmd *previous = nullptr;
+            if (ci && frame.cmds[ci - 1].type == CmdType::NativeDraw)
+                previous = &frame.nativeDraws[frame.cmds[ci - 1].index];
+            gsNativeBatch::Stats::note(previous, draw, GSNativeDraw::VcsWorld);
+        }
+
+        void report(const char *stage)
+        {
+            const auto now = ps2x::hostNow();
+            if (now - last < std::chrono::seconds(5))
+                return;
+            last = now;
+            const auto n = [](uint64_t x) { return static_cast<unsigned long long>(x); };
+            std::fprintf(stderr, "[native-batch] stage=%s world=%llu other=%llu runs=%llu longest=%zu possible_saved=%llu "
+                                 "same_mesh=%llu different_mesh=%llu barrier=%llu kind=%llu ineligible=%llu state=%llu transform=%llu\n",
+                         stage, n(world), n(other), n(runs), longest, n(outcomes[0]), n(sameMesh), n(differentMesh),
+                         n(outcomes[1]), n(outcomes[2]), n(outcomes[3]), n(outcomes[4]), n(outcomes[5]));
+            static_cast<gsNativeBatch::Stats &>(*this) = {};
+        }
+
+        std::chrono::steady_clock::time_point last = ps2x::hostNow();
     };
 
     // [gta-recomp] Draw sources (gsHwDrawSourceReport): per executed frame, what the native renderer drew (native draws,
@@ -1321,7 +1399,7 @@ namespace
                 if (!m_vb || m_vbCapacity < bytes)
                 {
                     m_vbCapacity = std::max<size_t>(bytes + bytes / 2, 1u << 20);
-                    m_vb = m_dev.createBuffer({m_vbCapacity, rhi::BufferUsage::Vertex, true, "gs vertices"});
+                    m_vb = m_dev.createBuffer({m_vbCapacity, rhi::BufferUsage::Vertex, true, "gs vertices", true});
                 }
                 m_dev.updateBuffer(*m_vb, f.vertices.data(), bytes);
             }
@@ -1330,7 +1408,7 @@ namespace
                 if (!m_nativeVb || m_nativeVbCapacity < f.nativeBytes.size())
                 {
                     m_nativeVbCapacity = std::max<size_t>(f.nativeBytes.size() + f.nativeBytes.size() / 2, 1u << 20);
-                    m_nativeVb = m_dev.createBuffer({m_nativeVbCapacity, rhi::BufferUsage::Vertex, true, "gs native transient vertices"});
+                    m_nativeVb = m_dev.createBuffer({m_nativeVbCapacity, rhi::BufferUsage::Vertex, true, "gs native transient vertices", true});
                 }
                 m_dev.updateBuffer(*m_nativeVb, f.nativeBytes.data(), f.nativeBytes.size());
             }
@@ -1355,6 +1433,12 @@ namespace
                 case CmdType::TexCreate:
                 {
                     const TexCreate &t = f.textures[c.index];
+                    if (m_logTextureJobs)
+                    {
+                        auto &seen = m_recentTextureKeys[mix64(0, t.key) & (m_recentTextureKeys.size() - 1u)];
+                        m_textureRecreates += seen && *seen == t.key;
+                        seen = t.key;
+                    }
                     rhi::TextureDesc d;
                     d.width = t.w;
                     d.height = t.h;
@@ -1364,8 +1448,31 @@ namespace
                     const auto createStart = ps2x::hostNow(); // [gta-recomp] tex_create_us / tex_kb
                     if (t.early) // [gta-recomp] made on a helper thread (makeTextureEarly): usually done long before
                     {
-                        t.early->done.wait(false);
-                        m_textures[t.key] = std::move(t.early->made);
+                        EarlyTexture &job = *t.early;
+                        if (job.adaptive && job.claim.take())
+                        {
+                            job.make(m_dev); // the queued helper will see the claim and leave it alone
+                            job.claim.finish();
+                            ++m_textureInline;
+                        }
+                        else
+                        {
+                            if (job.adaptive && !job.claim.ready())
+                            {
+                                const auto waiting = ps2x::hostNow();
+                                job.claim.wait();
+                                m_textureWaitUs += std::chrono::duration_cast<std::chrono::microseconds>(ps2x::hostNow() - waiting).count();
+                                ++m_textureWaits;
+                            }
+                            else
+                                job.claim.wait();
+                            if (job.adaptive && !job.made)
+                            {
+                                ++m_textureRetries;
+                                job.make(m_dev);
+                            }
+                        }
+                        m_textures[t.key] = std::move(job.made);
                     }
                     else if (!t.mips.empty()) // [gta-recomp] the chain built on the GS stage: one plain creation (buildMipChain)
                     {
@@ -1397,6 +1504,8 @@ namespace
                 {
                     const auto deleteStart = ps2x::hostNow(); // [gta-recomp] tex_create_us: releases too
                     m_textures.erase(f.texDeletes[c.index]);
+                    if (m_logTextureJobs)
+                        ++m_textureEvictions;
                     m_hudUp.erase(f.texDeletes[c.index]); // [gta-recomp] its Sharp HUD copy goes with it
                     m_hudUpJobs.erase(f.texDeletes[c.index]);
                     ps2perf::add(ps2perf::Counter::TexCreateUs, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1501,6 +1610,8 @@ namespace
                 case CmdType::NativeDraw:
                 {
                     const NativeDrawCmd &n = f.nativeDraws[c.index];
+                    if (NativeBatchStats::enabled())
+                        m_nativeBatchStats.note(f, ci, n);
                     if (logDraws)
                         std::fprintf(stderr, "[draw] native kind=%u n=%u mesh=%016llx fbp=%u zbp=%u tme=%u abe=%u fge=%u\n", n.kind, n.drawCount,
                                      (unsigned long long)n.meshKey, n.s.fbp, n.s.zbp, n.s.tme, n.s.abe, n.s.fge);
@@ -1525,6 +1636,34 @@ namespace
                 }
             }
             sources.endFrame();
+            if (NativeBatchStats::enabled())
+                m_nativeBatchStats.report("execute");
+            if (m_logTextureJobs && ps2x::hostNow() - m_lastTextureJobs >= std::chrono::seconds(5))
+            {
+                std::fprintf(stderr, "[texture-jobs] inline=%llu waits=%llu wait_us=%llu retries=%llu\n",
+                             (unsigned long long)m_textureInline, (unsigned long long)m_textureWaits,
+                             (unsigned long long)m_textureWaitUs, (unsigned long long)m_textureRetries);
+                m_textureInline = m_textureWaits = m_textureWaitUs = m_textureRetries = 0;
+                uint64_t bytes = 0;
+                for (const auto &[key, texture] : m_textures)
+                {
+                    if (!texture)
+                        continue;
+                    const auto &desc = texture->desc();
+                    for (uint32_t w = desc.width, h = desc.height, mip = 0; ; w = std::max(1u, w >> 1), h = std::max(1u, h >> 1))
+                    {
+                        bytes += uint64_t(w) * h * 4u;
+                        ++mip;
+                        if ((w == 1 && h == 1) || (desc.mipLevels && mip >= desc.mipLevels))
+                            break;
+                    }
+                }
+                std::fprintf(stderr, "[texture-cache] textures=%zu nominal_bytes=%llu evictions=%llu recent_recreates=%llu\n",
+                             m_textures.size(), (unsigned long long)bytes, (unsigned long long)m_textureEvictions,
+                             (unsigned long long)m_textureRecreates);
+                m_textureEvictions = m_textureRecreates = 0;
+                m_lastTextureJobs = ps2x::hostNow();
+            }
             endPass();
             m_dev.popMarker();
         }
@@ -3087,6 +3226,8 @@ namespace
                 m_hudUp[key] = nullptr; // never: drawn from the original
                 return nullptr;
             }
+            if (rhi::metalThermal::level.load(std::memory_order_relaxed) >= rhi::metalThermal::Level::Fair)
+                return nullptr;
             std::vector<uint32_t> pixels(size_t(w) * h);
             endPass();
             if (!m_dev.readTexture(src, 0, 0, w, h, pixels.data(), w * 4u))
@@ -3521,6 +3662,13 @@ namespace
         std::unordered_map<uint64_t, std::unique_ptr<rhi::Buffer>> m_meshes; // native draws' vertex data
         std::unique_ptr<rhi::Buffer> m_nativeVb; // transient native vertices of the frame
         size_t m_nativeVbCapacity = 0;
+        NativeBatchStats m_nativeBatchStats; // [gta-recomp] execute-side potential draws saved
+        bool m_logTextureJobs = std::getenv("PS2X_HW_UPSTATS") != nullptr;
+        std::chrono::steady_clock::time_point m_lastTextureJobs = ps2x::hostNow();
+        uint64_t m_textureInline = 0, m_textureWaits = 0, m_textureWaitUs = 0, m_textureRetries = 0;
+        uint64_t m_textureEvictions = 0, m_textureRecreates = 0;
+        // [gta-recomp] Bounded diagnostic. Collisions undercount recreated textures.
+        std::vector<std::optional<uint64_t>> m_recentTextureKeys = std::vector<std::optional<uint64_t>>(m_logTextureJobs ? 4096 : 0);
         size_t m_vbCapacity = 0;
         std::unique_ptr<rhi::Sampler> m_point, m_linear;
         uint32_t m_msaa = 1, m_anisotropy = 0;           // [gta-recomp] GSHwOptions
@@ -4399,8 +4547,9 @@ namespace
         // then converted as DecodeTexture does (CLUT / TEXA). Used when one queued upload is the latest writer of every
         // block the texture reads and holds every texel; otherwise VRAM as before. PS2X_HW_DECODE_FROM_UPLOAD=0: always
         // VRAM. PS2X_HW_DECODE_VERIFY=1: the VRAM decode runs as well and every pixel is compared.
-        bool decodeFromQueuedUpload(const GSDrawState &d, std::vector<uint32_t> &out)
+        bool decodeFromQueuedUpload(const GSDrawState &d, TexCreate &texture, bool mipChain)
         {
+            auto &out = texture.pixels;
             static const bool on = [] {
                 const char *e = std::getenv("PS2X_HW_DECODE_FROM_UPLOAD");
                 return !(e && e[0] == '0');
@@ -4475,53 +4624,85 @@ namespace
                 return true;
             }
         general:
-            // the upload's pixels by VRAM address (in units of its own pixels)
-            uint32_t lo = ~0u, hi = 0u;
-            for (uint32_t pass = 0; pass < 2u; ++pass)
+            thread_local std::vector<uint32_t> texels;
+            static const bool cacheLayouts = [] {
+                const char *e = std::getenv("PS2X_HW_UPLOAD_LAYOUT_CACHE");
+                return e && *e == '1';
+            }();
+            std::shared_ptr<const gsUploadLayout::Map> map;
+            if (cacheLayouts && c.direction == 0 && c.trxpos.dir == 0 && c.bitbltbuf.dpsm != t.psm)
             {
-                for (uint32_t v = 0; v < uh; ++v)
-                    for (uint32_t u = 0; u < uw; ++u)
+                const gsUploadLayout::Key key{{c.bitbltbuf.dpsm, c.bitbltbuf.dbp, c.bitbltbuf.dbw, c.trxpos.dsax, c.trxpos.dsay, uw, uh},
+                                              {t.psm, t.tbp0, t.tbw, 0u, 0u, w, h}};
+                const auto start = ps2x::hostNow();
+                const auto builds = m_uploadLayouts.builds;
+                map = m_uploadLayouts.get(key, source->data.size(), [&](auto upload, auto texture) {
+                    // soleQueuedWriter above already validated the texture's blocks this time.
+                    return !overlapsLayoutTarget(upload.first, upload.end) && !overlapsLayoutTarget(texture.first, texture.end);
+                });
+                if (m_uploadLayouts.builds != builds)
+                    m_layoutBuildUs += std::chrono::duration_cast<std::chrono::microseconds>(ps2x::hostNow() - start).count();
+                if (map && !verify && makeTextureEarly(texture, mipChain, &d, source->data, map))
+                {
+                    m_layoutUs += std::chrono::duration_cast<std::chrono::microseconds>(ps2x::hostNow() - start).count();
+                    ++m_decodeFromUpload;
+                    ++m_decodeCrossFormat;
+                    ++m_layoutJobs;
+                    return true;
+                }
+                if (map)
+                    map->unpack(source->data, texels);
+                m_layoutUs += std::chrono::duration_cast<std::chrono::microseconds>(ps2x::hostNow() - start).count();
+            }
+            if (!map)
+            {
+                // the upload's pixels by VRAM address (in units of its own pixels)
+                uint32_t lo = ~0u, hi = 0u;
+                for (uint32_t pass = 0; pass < 2u; ++pass)
+                {
+                    for (uint32_t v = 0; v < uh; ++v)
+                        for (uint32_t u = 0; u < uw; ++u)
+                        {
+                            uint32_t bit = 0, width = 0;
+                            if (!GSMem::PixelBits(c.bitbltbuf.dpsm, c.bitbltbuf.dbp, c.bitbltbuf.dbw, c.trxpos.dsax + u, c.trxpos.dsay + v, bit, width))
+                                return false;
+                            const uint32_t key = bit / ubits;
+                            if (pass == 0u)
+                            {
+                                lo = std::min(lo, key);
+                                hi = std::max(hi, key);
+                            }
+                            else
+                                m_scratchPixelAt[key - lo] = static_cast<int32_t>(v * uw + u);
+                        }
+                    if (pass == 0u)
+                    {
+                        if (lo > hi || hi - lo > (64u << 20) / 4u)
+                            return false;
+                        m_scratchPixelAt.assign(hi - lo + 1u, -1);
+                    }
+                }
+                // each texel's bits out of the upload's pixel holding them
+                texels.resize(static_cast<size_t>(w) * h);
+                const uint8_t *bytes = source->data.data();
+                const size_t dataBits = source->data.size() * 8u;
+                for (uint32_t y = 0; y < h; ++y)
+                    for (uint32_t x = 0; x < w; ++x)
                     {
                         uint32_t bit = 0, width = 0;
-                        if (!GSMem::PixelBits(c.bitbltbuf.dpsm, c.bitbltbuf.dbp, c.bitbltbuf.dbw, c.trxpos.dsax + u, c.trxpos.dsay + v, bit, width))
+                        if (!GSMem::PixelBits(t.psm, t.tbp0, t.tbw, x, y, bit, width) || width > 32u)
                             return false;
-                        const uint32_t key = bit / ubits;
-                        if (pass == 0u)
-                        {
-                            lo = std::min(lo, key);
-                            hi = std::max(hi, key);
-                        }
-                        else
-                            m_scratchPixelAt[key - lo] = static_cast<int32_t>(v * uw + u);
+                        const uint32_t key = bit / ubits, within = bit % ubits;
+                        if (key < lo || key > hi || within + width > ubits || m_scratchPixelAt[key - lo] < 0)
+                            return false; // a texel the upload does not hold
+                        const size_t at = static_cast<size_t>(m_scratchPixelAt[key - lo]) * ubits + within;
+                        if (at + width > dataBits)
+                            return false;
+                        uint64_t word = 0;
+                        std::memcpy(&word, bytes + at / 8u, std::min<size_t>(8u, source->data.size() - at / 8u));
+                        texels[static_cast<size_t>(y) * w + x] = static_cast<uint32_t>((word >> (at % 8u)) & ((width >= 32u) ? 0xFFFFFFFFull : ((1ull << width) - 1ull)));
                     }
-                if (pass == 0u)
-                {
-                    if (lo > hi || hi - lo > (64u << 20) / 4u)
-                        return false;
-                    m_scratchPixelAt.assign(hi - lo + 1u, -1);
-                }
             }
-            // each texel's bits out of the upload's pixel holding them
-            thread_local std::vector<uint32_t> texels;
-            texels.resize(static_cast<size_t>(w) * h);
-            const uint8_t *bytes = source->data.data();
-            const size_t dataBits = source->data.size() * 8u;
-            for (uint32_t y = 0; y < h; ++y)
-                for (uint32_t x = 0; x < w; ++x)
-                {
-                    uint32_t bit = 0, width = 0;
-                    if (!GSMem::PixelBits(t.psm, t.tbp0, t.tbw, x, y, bit, width) || width > 32u)
-                        return false;
-                    const uint32_t key = bit / ubits, within = bit % ubits;
-                    if (key < lo || key > hi || within + width > ubits || m_scratchPixelAt[key - lo] < 0)
-                        return false; // a texel the upload does not hold
-                    const size_t at = static_cast<size_t>(m_scratchPixelAt[key - lo]) * ubits + within;
-                    if (at + width > dataBits)
-                        return false;
-                    uint64_t word = 0;
-                    std::memcpy(&word, bytes + at / 8u, std::min<size_t>(8u, source->data.size() - at / 8u));
-                    texels[static_cast<size_t>(y) * w + x] = static_cast<uint32_t>((word >> (at % 8u)) & ((width >= 32u) ? 0xFFFFFFFFull : ((1ull << width) - 1ull)));
-                }
             m_cpu.DecodeTextureFromTexels(d, texels, out);
             ++m_decodeFromUpload;
             if (c.bitbltbuf.dpsm != t.psm)
@@ -4533,6 +4714,8 @@ namespace
                 m_cpu.DecodeTexture(d, fromVram);
                 const bool same = fromVram == out;
                 ++(same ? m_decodeVerifySame : m_decodeVerifyDiffer);
+                if (map)
+                    ++(same ? m_layoutVerifySame : m_layoutVerifyDiffer);
                 if (!same && m_decodeVerifyDiffer <= 8u)
                 {
                     size_t k = 0;
@@ -4998,6 +5181,27 @@ namespace
             return false;
         }
 
+        // [gta-recomp] Conservative VRAM coverage for the optional cross-format map, including wrapped targets.
+        bool overlapsLayoutTarget(uint32_t first, uint32_t end) const
+        {
+            const auto overlaps = [&](uint32_t base, uint32_t pages) {
+                return (first < base + pages && end > base) ||
+                       (base + pages > kPages && first < base + pages - kPages);
+            };
+            for (const auto &[base, rt] : m_rts)
+                if (overlaps(base, rt.pageRows * rt.fbw))
+                    return true;
+            for (const auto &[base, depth] : m_depthBufs)
+            {
+                uint32_t pw, ph;
+                pageSize(depth.zpsm, pw, ph);
+                const uint32_t stride = std::max(1u, (depth.fbw * 64u + pw - 1u) / pw);
+                if (overlaps(base, stride * ((depth.height + ph - 1u) / ph)))
+                    return true;
+            }
+            return false;
+        }
+
         // Blocks of a rectangle; formats RectBlocks does not know count as their whole pages.
         void rectBlocks(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t w, uint32_t h, std::vector<uint16_t> &touched,
                         std::vector<uint16_t> *full)
@@ -5384,6 +5588,19 @@ namespace
             m_texNamed = m_texUnnamed = 0;
             m_bindCalls = m_bindRepeats = m_bindLookups = m_bindLookupHits = 0;
             m_clutFromUpload = m_decodeFromUpload = m_decodeCrossFormat = m_decodeFromVram = m_decodeFast = 0;
+            if (m_uploadLayouts.builds || m_uploadLayouts.hits)
+            {
+                std::fprintf(stderr, "[upload-layout] builds=%llu hits=%llu evictions=%llu bytes=%zu total_us=%llu build_us=%llu "
+                                     "verified=%llu mismatches=%llu jobs=%llu\n",
+                             (unsigned long long)m_uploadLayouts.builds, (unsigned long long)m_uploadLayouts.hits,
+                             (unsigned long long)m_uploadLayouts.evictions, m_uploadLayouts.retainedBytes(),
+                             (unsigned long long)m_layoutUs, (unsigned long long)m_layoutBuildUs,
+                             (unsigned long long)m_layoutVerifySame, (unsigned long long)m_layoutVerifyDiffer,
+                             (unsigned long long)m_layoutJobs);
+                m_uploadLayouts.builds = m_uploadLayouts.hits = m_uploadLayouts.evictions = 0;
+                m_layoutUs = m_layoutBuildUs = m_layoutVerifySame = m_layoutVerifyDiffer = 0;
+                m_layoutJobs = 0;
+            }
             m_lazyDeferred = m_lazyWritten = m_lazyDropped = 0;
             for (uint64_t &w : m_lazyWhy)
                 w = 0;
@@ -5576,6 +5793,11 @@ namespace
             nd.constants[124] = state.context.xyoffset.ofx / 16.0f;
             nd.constants[125] = state.context.xyoffset.ofy / 16.0f;
             nd.constants[126] = zs;
+            if (NativeBatchStats::enabled())
+            {
+                m_nativeBatchStats.note(f, f.cmds.size(), nd);
+                m_nativeBatchStats.report("record");
+            }
             f.cmds.push_back({CmdType::NativeDraw, static_cast<uint32_t>(f.nativeDraws.size())});
             f.nativeDraws.push_back(nd);
             f.nativeVertices += draw.drawCount;
@@ -5717,6 +5939,8 @@ namespace
                 if (m_dumpBatchesLeft > 0)
                     --m_dumpBatchesLeft;
                 m_rhi->composeDisplay(*frames.back());
+                if (rhi::metalTrace::enabled)
+                    m_displayContent = ++rhi::metalTrace::contentSerial;
                 g_shownInputNs.store(frames.back()->inputNs, std::memory_order_relaxed); // [gta-recomp] gsHwShownInputNs
                 noteDelayStages(frames.back()->inputNs, frames.back()->queuedNs, takenNs);
                 // [gta-recomp] the shape on screen is the displayed picture's own (shapeOf), not the newest frame's
@@ -5780,6 +6004,8 @@ namespace
             texture = m_rhi->display();
             if (!texture)
                 return false;
+            if (rhi::metalTrace::enabled)
+                rhi::metalTrace::content = m_displayContent;
             width = m_rhi->displayWidth();
             height = m_rhi->displayHeight();
             return true;
@@ -6128,8 +6354,13 @@ namespace
             tc.key = key;
             tc.w = d.textureWidth;
             tc.h = d.textureHeight;
+            static const bool cpuMips = [] {
+                const char *e = std::getenv("PS2X_HW_CPU_MIPS");
+                return !(e && *e == '0');
+            }();
+            const bool mipChain = m_anisotropy > 1u && cpuMips && tc.w <= 4096u && tc.h <= 4096u;
             const auto decodeStart = ps2x::hostNow(); // [gta-recomp] tex_decode_us
-            if (!decodeFromQueuedUpload(d, tc.pixels)) // [gta-recomp] step 3c
+            if (!decodeFromQueuedUpload(d, tc, mipChain)) // [gta-recomp] step 3c
             {
                 if (materializeRectKeepTransfer(t.psm, t.tbp0, t.tbw, 0u, 0u, d.textureWidth, d.textureHeight))
                     ++m_lazyWhy[1];
@@ -6153,13 +6384,7 @@ namespace
             }
             // [gta-recomp] anisotropic filtering samples a mip chain: built here, on the GS stage, not on the main thread's
             // GPU queue (PS2X_HW_CPU_MIPS=0: a render-target texture and GenerateMips each, as before)
-            static const bool cpuMips = [] {
-                const char *e = std::getenv("PS2X_HW_CPU_MIPS");
-                return !(e && *e == '0');
-            }();
-            const bool mipChain = m_anisotropy > 1u && cpuMips && tc.w <= 4096u && tc.h <= 4096u &&
-                                  tc.pixels.size() == size_t(tc.w) * tc.h;
-            if (!makeTextureEarly(tc, mipChain) && mipChain)
+            if (!tc.early && tc.pixels.size() == size_t(tc.w) * tc.h && !makeTextureEarly(tc, mipChain) && mipChain)
                 buildMipChain(tc.pixels, tc.w, tc.h, tc.mips);
             ps2perf::add(ps2perf::Counter::TexDecodeUs, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                                             ps2x::hostNow() - decodeStart).count()));
@@ -6178,65 +6403,110 @@ namespace
         // chain for anisotropic filtering - while the GS stage goes on; the main thread takes it when it executes the
         // TexCreate (waiting only if it is not done yet). True when handed off (tc.pixels moved there).
         // PS2X_HW_EARLY_TEXTURES=0: made on the main thread, as before (the default with Vulkan; =1 turns it on there).
-        bool makeTextureEarly(TexCreate &tc, bool mipChain)
+        bool makeTextureEarly(TexCreate &tc, bool mipChain, const GSDrawState *state = nullptr,
+                              std::span<const uint8_t> source = {}, std::shared_ptr<const gsUploadLayout::Map> layout = {})
         {
             rhi::Device *dev = m_earlyDevice.load(std::memory_order_acquire);
-            if (!dev || tc.pixels.size() != size_t(tc.w) * tc.h)
+            if (!dev)
+                return false;
+            static const bool adapt = [] {
+                const char *e = std::getenv("PS2X_HW_ADAPTIVE_TEXTURES");
+                return e && *e == '1';
+            }();
+            const bool adaptive = adapt && dev->backend() == rhi::Backend::Metal;
+            const size_t pixels = size_t(tc.w) * tc.h;
+            if (layout && (!adaptive || pixels < 16384u ||
+                           (tc.w <= 256u && tc.h <= 256u && g_textureTagger.load(std::memory_order_relaxed))))
+                return false; // immediate tag classification needs the decoded pixels on the GS stage
+            if (adaptive && (pixels > (256u << 10) || source.size() > (1u << 20) ||
+                             rhi::metalThermal::level.load(std::memory_order_relaxed) >= rhi::metalThermal::Level::Serious))
                 return false;
             if (m_anisotropy > 1u && !mipChain)
                 return false; // a chain by GenerateMips (PS2X_HW_CPU_MIPS=0): the immediate context, main thread only
             static const bool dumping = std::getenv("PS2X_HW_DUMP_TEX") != nullptr; // the executor writes t.pixels
             if (dumping)
                 return false;
+            // A single GS producer admits jobs, and consumers can only remove them while the snapshot is copied.
+            if (adaptive)
+            {
+                std::lock_guard<std::mutex> lock(m_makeMutex);
+                if (m_makeQueue.size() >= 8u)
+                    return false;
+            }
             auto job = std::make_shared<EarlyTexture>();
             job->w = tc.w;
             job->h = tc.h;
             job->mipChain = mipChain;
-            job->pixels = std::move(tc.pixels);
-            tc.pixels.clear();
+            job->adaptive = adaptive;
+            if (layout)
+            {
+                auto upload = std::make_unique<EarlyTexture::FrozenUpload>();
+                if (!m_cpu.SnapshotTexturePalette(*state, upload->palette))
+                    return false;
+                upload->source.assign(source.begin(), source.end());
+                upload->layout = std::move(layout);
+                job->upload = std::move(upload);
+            }
+            else
+                job->pixels = std::move(tc.pixels);
             tc.early = job;
             {
                 std::lock_guard<std::mutex> lock(m_makeMutex);
-                if (m_makers.empty())
-                    for (int i = 0; i < 2; ++i)
-                        m_makers.emplace_back([this, dev] { textureMaker(*dev); });
                 m_makeQueue.push_back(std::move(job));
+                const size_t wanted = adaptive ? std::min(textureWorkerLimit(), m_makeQueue.size() + m_makeRunning) : 2u;
+                while (m_makers.size() < wanted)
+                    m_makers.emplace_back([this, dev, adaptive] { textureMaker(*dev, adaptive); });
             }
             m_makeCv.notify_one();
             return true;
         }
 
-        void textureMaker(rhi::Device &dev)
+        static size_t textureWorkerLimit()
         {
+            if (rhi::metalThermal::level.load(std::memory_order_relaxed) >= rhi::metalThermal::Level::Fair)
+                return 1;
+            static const size_t limit = std::clamp(std::thread::hardware_concurrency(), 4u, 7u) - 3u;
+            return limit;
+        }
+
+        void textureMaker(rhi::Device &dev, bool adaptive)
+        {
+#if defined(__APPLE__)
+            if (adaptive)
+                pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
             for (;;)
             {
                 std::shared_ptr<EarlyTexture> job;
                 {
                     std::unique_lock<std::mutex> lock(m_makeMutex);
-                    m_makeCv.wait(lock, [&] { return m_makeStop || !m_makeQueue.empty(); });
+                    m_makeCv.wait(lock, [&] {
+                        return m_makeStop || (!m_makeQueue.empty() && (!adaptive || m_makeRunning < textureWorkerLimit()));
+                    });
                     if (m_makeQueue.empty())
                         return;
                     job = std::move(m_makeQueue.front());
                     m_makeQueue.pop_front();
+                    if (adaptive)
+                        ++m_makeRunning;
                 }
-                rhi::TextureDesc d;
-                d.width = job->w;
-                d.height = job->h;
-                d.usage = rhi::UsageSampled;
-                d.name = "gs texture";
-                if (job->mipChain)
+                if (!adaptive)
                 {
-                    buildMipChain(job->pixels, job->w, job->h, job->mips);
-                    const void *levels[16];
-                    job->made = dev.createTextureLevels(d, levels, mipLevels(job->pixels, job->mips, job->w, job->h, levels));
+                    job->make(dev);
+                    job->claim.finish();
+                    continue;
                 }
-                else
-                    job->made = dev.createTexture(d, job->pixels.data(), job->w * 4u);
-                job->bytes = (job->pixels.size() + job->mips.size()) * 4u;
-                std::vector<uint32_t>().swap(job->pixels); // the memory back now, not when the frame is recycled
-                std::vector<uint32_t>().swap(job->mips);
-                job->done.store(true, std::memory_order_release);
-                job->done.notify_all();
+                if (job->claim.take())
+                {
+                    try { job->make(dev); }
+                    catch (const std::bad_alloc &) {} // decoded inputs stay owned for the first-use retry
+                    job->claim.finish();
+                }
+                {
+                    std::lock_guard<std::mutex> lock(m_makeMutex);
+                    --m_makeRunning;
+                }
+                m_makeCv.notify_one();
             }
         }
 
@@ -6547,6 +6817,7 @@ namespace
         std::deque<std::shared_ptr<EarlyTexture>> m_makeQueue;
         std::vector<std::thread> m_makers;
         bool m_makeStop = false;
+        size_t m_makeRunning = 0; // [gta-recomp] adaptive helper limit (m_makeMutex)
         GSCpuBackend m_cpu;
         GSTransferCommand m_transfer{};
         std::unique_ptr<Frame> m_frame;
@@ -6626,6 +6897,10 @@ namespace
         uint64_t m_clutFromUpload = 0, m_clutVerifySame = 0, m_clutVerifyDiffer = 0; // [gta-recomp] loadClutFromQueuedUpload
         uint64_t m_decodeFromUpload = 0, m_decodeVerifySame = 0, m_decodeVerifyDiffer = 0; // [gta-recomp] decodeFromQueuedUpload
         uint64_t m_decodeCrossFormat = 0, m_decodeFromVram = 0, m_decodeFast = 0;
+        gsUploadLayout::Cache m_uploadLayouts; // [gta-recomp] GS-thread-only geometry cache
+        NativeBatchStats m_nativeBatchStats; // [gta-recomp] producer-side potential draws saved
+        uint64_t m_layoutUs = 0, m_layoutBuildUs = 0, m_layoutVerifySame = 0, m_layoutVerifyDiffer = 0;
+        uint64_t m_layoutJobs = 0;
         std::vector<int32_t> m_scratchPixelAt; // decodeFromQueuedUpload: upload pixel index by VRAM address
         uint64_t m_lazyWhy[4]{}; // what forced queued uploads out: clut load, texture decode, direct upload, other
         std::unordered_map<uint32_t, DepthInfo> m_depthBufs; // zbp -> format / width
@@ -6638,6 +6913,7 @@ namespace
         // main thread
         std::unique_ptr<RhiExecutor> m_rhi; // [gta-recomp] the renderer (D3D11)
         uint64_t m_executedFrames = 0;
+        uint64_t m_displayContent = 0; // [gta-recomp] Metal trace only
         uint32_t m_loggedTransfers = 0, m_loggedTextures = 0;
         bool m_dumped = false;
         bool m_f12Down = false; // [gta-recomp]

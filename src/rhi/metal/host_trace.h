@@ -23,7 +23,10 @@ namespace rhi::metalTrace
     // Only the render thread writes. The watchdog reads a single coherent snapshot.
     inline bool enabled = false;
     inline bool summaryEnabled = false;
+    inline bool thermalEnabled = false;
     inline uint64_t serial = 0, startNs = 0, gameEpochNs = 0;
+    inline uint64_t contentSerial = 0;
+    inline uint64_t content = 0; // composition identity for this host frame, 0 when unknown
     inline Stage entered = Stage::Idle, completed = Stage::Idle;
     inline std::atomic<uint64_t> progress{0};
 
@@ -43,6 +46,7 @@ namespace rhi::metalTrace
         ++serial;
         startNs = nowNs();
         gameEpochNs = epoch;
+        content = 0;
         entered = Stage::Events;
         publish();
     }

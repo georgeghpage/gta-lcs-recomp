@@ -68,6 +68,7 @@ namespace rhi
         BufferUsage usage = BufferUsage::Vertex;
         bool dynamic = true; // rewritten by the CPU (whole buffer per update)
         const char *name = nullptr;
+        bool frameStream = false; // updated before every use in a new frame, with no persistent contents
     };
 
     class Buffer

@@ -9,6 +9,7 @@
 #include "runtime/ps2_control.h"
 
 #include "platform/platform.h"
+#include "rhi/metal/thermal_policy.h" // [gta-recomp] keep queued audio frozen with the guest
 
 #include <algorithm>
 #include <atomic>
@@ -82,6 +83,11 @@ namespace
 
     void callback(int16_t *out, uint32_t frames)
     {
+        if (rhi::metalThermal::guestPaused.load(std::memory_order_relaxed))
+        {
+            std::fill_n(out, size_t(frames) * 2u, int16_t{0});
+            return;
+        }
         std::lock_guard<std::mutex> lock(g_mutex);
         if (!g_primed && g_queued >= g_target)
             g_primed = true;

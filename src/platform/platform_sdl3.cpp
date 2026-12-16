@@ -1,5 +1,6 @@
 // SDL3 implementation of platform.h.
 #include "platform/platform.h"
+#include "rhi/metal/thermal_policy.h"
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -760,7 +761,21 @@ namespace platform
     void waitNextFrame()
     {
         // 60 host frames per second by default, as raylib's SetTargetFPS(60) did; setFrameRate changes it
-        const uint64_t kPeriodNs = g_framePeriodNs.load(std::memory_order_relaxed);
+        uint64_t kPeriodNs = g_framePeriodNs.load(std::memory_order_relaxed);
+#if defined(__APPLE__)
+        using namespace rhi::metalThermal;
+        const auto pressure = level.load(std::memory_order_relaxed);
+        if (pressure == Level::Critical)
+        {
+            g_leadRan = false;
+            g_slept = false;
+            g_nextFrameNs = 0;
+            SDL_Delay(100);
+            return;
+        }
+        if (pressure == Level::Serious)
+            kPeriodNs = std::max(kPeriodNs, uint64_t{1000000000u / 30u});
+#endif
         const uint64_t now = SDL_GetTicksNS();
         g_nextFrameNs = g_nextFrameNs ? g_nextFrameNs + kPeriodNs : now + kPeriodNs;
         g_leadRan = false;

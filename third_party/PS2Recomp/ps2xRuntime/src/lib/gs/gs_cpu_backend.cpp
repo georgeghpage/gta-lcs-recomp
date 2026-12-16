@@ -1246,6 +1246,12 @@ void GSCpuBackend::DecodeTextureFromTexels(const GSDrawState &state, const std::
         out[i] = convertTexel(state, texels[i]);
 }
 
+bool GSCpuBackend::SnapshotTexturePalette(const GSDrawState &state, uint32_t (&table)[256])
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return paletteTable(state, table);
+}
+
 // [gta-recomp] A paletted texture's 256 possible texels converted once (convertTexel's LookupCLUT for every index):
 // decoding then costs a table read per texel instead of the CLUT addressing and TEXA per texel - the same values.
 // Texture bursts while driving decode hundreds of these in a frame (PERFORMANCE.md 21). False for other formats.
